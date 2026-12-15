@@ -4,7 +4,6 @@
 #include "hid_pdc.h"
 #include "ups_map.h"
 #include "usb_host_manager.h"
-#include "usb_host_manager.h"
 #include "wifi_manager.h"
 #include "led_status.h"
 #include "esp_http_server.h"
@@ -18,6 +17,7 @@
 #include "version.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include <ctype.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,11 +79,20 @@ static int capture_vprintf(const char *fmt, va_list args)
 
 static void url_decode(char *dst, const char *src, size_t dst_size)
 {
+    if (dst == NULL || dst_size == 0) return;
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+
     size_t di = 0;
     while (*src && di < dst_size - 1) {
         if (*src == '+') {
-            dst[di++] = ' '; src++;
-        } else if (*src == '%' && src[1] && src[2]) {
+            dst[di++] = ' ';
+            src++;
+        } else if (*src == '%' &&
+                   isxdigit((unsigned char)src[1]) &&
+                   isxdigit((unsigned char)src[2])) {
             char hex[3] = { src[1], src[2], 0 };
             dst[di++] = (char)strtol(hex, NULL, 16);
             src += 3;
@@ -99,15 +108,16 @@ static bool get_form_value(const char *body, const char *key, char *value, size_
     char search[64];
     snprintf(search, sizeof(search), "%s=", key);
 
-    const char *start = strstr(body, search);
-    if (!start) return false;
-
-    /* make sure we matched the full key, not a suffix of another key */
-    if (start != body && *(start - 1) != '&') {
-        /* search again after first hit */
-        start = strstr(start + 1, search);
-        if (!start) return false;
+    const char *p = body;
+    const char *start = NULL;
+    while ((start = strstr(p, search)) != NULL) {
+        /* make sure we matched the full key, not a suffix of another key */
+        if (start == body || *(start - 1) == '&') {
+            break;
+        }
+        p = start + 1;
     }
+    if (!start) return false;
 
     start += strlen(search);
     const char *end = strchr(start, '&');
@@ -159,6 +169,25 @@ esp_err_t config_load(app_config_t *config)
     config->publish_interval_ms = CONFIG_MQTT_PUBLISH_INTERVAL_MS;
     config->device_slug[0] = '\0';   /* blank => MAC-derived id */
     config->device_name[0] = '\0';   /* blank => "APC UPS (MAC)" */
+#ifdef CONFIG_STATUS_LED_ENABLED
+    config->led_enabled = true;
+    config->led_gpio = CONFIG_STATUS_LED_GPIO;
+#ifdef CONFIG_STATUS_LED_WS2812
+    config->led_ws2812 = true;
+#else
+    config->led_ws2812 = false;
+#endif
+#ifdef CONFIG_STATUS_LED_ACTIVE_LOW
+    config->led_active_low = true;
+#else
+    config->led_active_low = false;
+#endif
+#else
+    config->led_enabled = false;
+    config->led_gpio = 48;
+    config->led_ws2812 = true;
+    config->led_active_low = false;
+#endif
     config->provisioned = false;
 
     /* Override from NVS if previously saved */
@@ -177,6 +206,15 @@ esp_err_t config_load(app_config_t *config)
         nvs_get_u32(nvs, "pub_interval", &config->publish_interval_ms);
         len = sizeof(config->device_slug); nvs_get_str(nvs, "dev_slug", config->device_slug, &len);
         len = sizeof(config->device_name); nvs_get_str(nvs, "dev_name", config->device_name, &len);
+
+        uint8_t u8v = 0;
+        if (nvs_get_u8(nvs, "led_en", &u8v) == ESP_OK) config->led_enabled = (u8v != 0);
+        if (nvs_get_u8(nvs, "led_gpio", &u8v) == ESP_OK && led_status_pin_is_safe((int)u8v)) {
+            config->led_gpio = (int8_t)u8v;
+        }
+        if (nvs_get_u8(nvs, "led_ws", &u8v) == ESP_OK) config->led_ws2812 = (u8v != 0);
+        if (nvs_get_u8(nvs, "led_actlow", &u8v) == ESP_OK) config->led_active_low = (u8v != 0);
+
         nvs_close(nvs);
         ESP_LOGI(TAG, "Config loaded from NVS (overrides applied)");
     } else {
@@ -200,6 +238,10 @@ static esp_err_t config_save(const app_config_t *config)
     nvs_set_u32(nvs, "pub_interval", config->publish_interval_ms);
     nvs_set_str(nvs, "dev_slug", config->device_slug);
     nvs_set_str(nvs, "dev_name", config->device_name);
+    nvs_set_u8(nvs, "led_en",     config->led_enabled ? 1 : 0);
+    nvs_set_u8(nvs, "led_gpio",   (uint8_t)config->led_gpio);
+    nvs_set_u8(nvs, "led_ws",     config->led_ws2812 ? 1 : 0);
+    nvs_set_u8(nvs, "led_actlow", config->led_active_low ? 1 : 0);
 
     err = nvs_commit(nvs);
     nvs_close(nvs);
@@ -388,6 +430,61 @@ static esp_err_t root_handler(httpd_req_t *req)
         (unsigned long)(current_config->publish_interval_ms / 1000));
     httpd_resp_sendstr_chunk(req, buf);
 
+    /* Status LED (stored in NVS so one firmware binary works on any ESP32-S3 board) */
+    const char *cur_mode = !current_config->led_enabled ? "off"
+                         : (current_config->led_ws2812 ? "ws2812"
+                         : (current_config->led_active_low ? "gpio_low" : "gpio_high"));
+    char ledbuf[1024];
+    snprintf(ledbuf, sizeof(ledbuf),
+        "<div class='card'><h2>Status LED</h2>"
+        "<label>Board Preset</label>"
+        "<select id='led_preset'>"
+            "<option value='48:ws2812'>GPIO 48 — WS2812 (S3 N16R8 / N8R8 / SuperMini)</option>"
+            "<option value='38:ws2812'>GPIO 38 — WS2812 (DevKitC v1.1)</option>"
+            "<option value='21:ws2812'>GPIO 21 — WS2812 (ESP32-S3-Zero)</option>"
+            "<option value='off'>Disabled</option>"
+            "<option value='custom'>Custom...</option>"
+        "</select>"
+        "<label>Driver Mode</label>"
+        "<select name='led_mode' id='led_mode'>"
+            "<option value='ws2812'%s>WS2812 RGB</option>"
+            "<option value='gpio_high'%s>Plain GPIO (active high)</option>"
+            "<option value='gpio_low'%s>Plain GPIO (active low)</option>"
+            "<option value='off'%s>Disabled</option>"
+        "</select>"
+        "<label>GPIO Pin</label>"
+        "<input name='led_gpio' id='led_gpio' type='number' min='1' max='48' value='%d'>"
+        "<small style='color:#8080a0'>Reserved pins rejected: 0, 3, 19-20 (USB), 26-37 (Flash/PSRAM), 43-46.</small>"
+        "</div>",
+        strcmp(cur_mode, "ws2812")    == 0 ? " selected" : "",
+        strcmp(cur_mode, "gpio_high") == 0 ? " selected" : "",
+        strcmp(cur_mode, "gpio_low")  == 0 ? " selected" : "",
+        strcmp(cur_mode, "off")       == 0 ? " selected" : "",
+        (int)current_config->led_gpio);
+    httpd_resp_sendstr_chunk(req, ledbuf);
+
+    httpd_resp_sendstr_chunk(req,
+        "<script>"
+        "var lp=document.getElementById('led_preset'),"
+        "lm=document.getElementById('led_mode'),"
+        "lg=document.getElementById('led_gpio');"
+        "function syncLedPreset(){"
+        "if(lm.value==='off'){lp.value='off';lg.disabled=true;return;}"
+        "lg.disabled=false;"
+        "var k=lg.value+':'+lm.value;"
+        "lp.value=(k==='48:ws2812'||k==='38:ws2812'||k==='21:ws2812')?k:'custom';"
+        "}"
+        "lp.onchange=function(){"
+        "if(this.value==='off'){lm.value='off';}"
+        "else if(this.value!=='custom'){"
+        "var p=this.value.split(':');lg.value=p[0];lm.value=p[1];}"
+        "syncLedPreset();"
+        "};"
+        "lm.onchange=syncLedPreset;"
+        "lg.oninput=syncLedPreset;"
+        "syncLedPreset();"
+        "</script>");
+
     httpd_resp_sendstr_chunk(req,
         "<button type='submit'>Save &amp; Reboot</button></form>");
 
@@ -471,7 +568,12 @@ static esp_err_t ota_post_handler_inner(httpd_req_t *req)
     esp_err_t err = esp_ota_begin(update, OTA_WITH_SEQUENTIAL_WRITES, &ota);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "OTA: esp_ota_begin failed: %s", esp_err_to_name(err));
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_begin failed");
+        if (err == ESP_ERR_OTA_ROLLBACK_INVALID_STATE) {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                "Firmware pending verification, retry in 15s");
+        } else {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "ota_begin failed");
+        }
         return ESP_FAIL;
     }
 
@@ -488,11 +590,21 @@ static esp_err_t ota_post_handler_inner(httpd_req_t *req)
        upload is cheap and says how far it got. */
     const int total = req->content_len;
     int remaining = total, next_mark = 128 * 1024;
+    int timeouts = 0;
     int64_t t0 = esp_timer_get_time();
 
     while (remaining > 0) {
         int r = httpd_req_recv(req, buf, remaining < OTA_CHUNK ? remaining : OTA_CHUNK);
-        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;   /* retry on transient timeout */
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts <= 3) continue;
+            ESP_LOGE(TAG, "OTA: recv timed out repeatedly after %d of %d bytes",
+                     total - remaining, total);
+            free(buf);
+            esp_ota_abort(ota);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Receive timeout");
+            return ESP_FAIL;
+        }
+        timeouts = 0;
         if (r <= 0) {
             ESP_LOGE(TAG, "OTA: recv error (%d) after %d of %d bytes",
                      r, total - remaining, total);
@@ -555,46 +667,51 @@ static esp_err_t status_handler(httpd_req_t *req)
     send_page_header(req, "APC UPS Status", true);
 
     /* UPS Metrics */
-    const ups_metrics_t *m = apc_hid_get_metrics();
+    ups_metrics_t m;
+    apc_hid_get_metrics_snapshot(&m);
 
     httpd_resp_sendstr_chunk(req,
         "<div class='card'><h2>UPS Metrics</h2><table>");
 
-    if (m->valid) {
+    if (m.valid) {
+        char status_esc[128], beeper_esc[48];
+        html_escape(status_esc, m.status_string, sizeof(status_esc));
+        html_escape(beeper_esc, m.beeper_status, sizeof(beeper_esc));
+
         snprintf(buf, sizeof(buf),
             "<tr><th>Status</th><td class='val %s'>%s</td></tr>"
             "<tr><th>Battery Charge</th><td class='val'>%.0f%%</td></tr>"
             "<tr><th>Battery Voltage</th><td class='val'>%.1f V</td></tr>"
             "<tr><th>Battery Runtime</th><td class='val'>%.0f s (%.1f min)</td></tr>",
-            m->status.online ? "online" : "offline",
-            m->status_string,
-            m->battery_charge,
-            m->battery_voltage,
-            m->battery_runtime, m->battery_runtime / 60.0f);
+            m.status.online ? "online" : "offline",
+            status_esc,
+            m.battery_charge,
+            m.battery_voltage,
+            m.battery_runtime, m.battery_runtime / 60.0f);
         httpd_resp_sendstr_chunk(req, buf);
 
         snprintf(buf, sizeof(buf),
             "<tr><th>Input Voltage</th><td class='val'>%.0f V</td></tr>"
             "<tr><th>Load</th><td class='val'>%.0f%%</td></tr>",
-            m->input_voltage, m->load_percent);
+            m.input_voltage, m.load_percent);
         httpd_resp_sendstr_chunk(req, buf);
 
-        if (m->nominal_power > 0) {
+        if (m.nominal_power > 0) {
             snprintf(buf, sizeof(buf),
                 "<tr><th>Nominal Power</th><td class='val'>%.0f W</td></tr>",
-                m->nominal_power);
+                m.nominal_power);
             httpd_resp_sendstr_chunk(req, buf);
         }
-        if (m->input_voltage_nominal > 0) {
+        if (m.input_voltage_nominal > 0) {
             snprintf(buf, sizeof(buf),
                 "<tr><th>Nominal Input</th><td class='val'>%.0f V</td></tr>",
-                m->input_voltage_nominal);
+                m.input_voltage_nominal);
             httpd_resp_sendstr_chunk(req, buf);
         }
-        if (strlen(m->beeper_status) > 0) {
+        if (strlen(m.beeper_status) > 0) {
             snprintf(buf, sizeof(buf),
                 "<tr><th>Beeper</th><td class='val'>%s</td></tr>",
-                m->beeper_status);
+                beeper_esc);
             httpd_resp_sendstr_chunk(req, buf);
         }
     } else {
@@ -605,19 +722,38 @@ static esp_err_t status_handler(httpd_req_t *req)
     httpd_resp_sendstr_chunk(req, "</table></div>");
 
     /* Connection Info */
-    snprintf(buf, sizeof(buf),
+    char ssid_esc[128], url_esc[256], led_esc[192], fw_info[96];
+    html_escape(ssid_esc, current_config->wifi_ssid, sizeof(ssid_esc));
+    html_escape(url_esc,  current_config->mqtt_url,  sizeof(url_esc));
+    html_escape(led_esc,  led_status_info(),         sizeof(led_esc));
+
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+    bool pending = (running != NULL &&
+                    esp_ota_get_state_partition(running, &ota_state) == ESP_OK &&
+                    ota_state == ESP_OTA_IMG_PENDING_VERIFY);
+    snprintf(fw_info, sizeof(fw_info), "v" HMS_ESP_APC_VERSION " (%s%s)",
+             running ? running->label : "?",
+             pending ? " - pending verify" : "");
+
+    char connbuf[1280];
+    snprintf(connbuf, sizeof(connbuf),
         "<div class='card'><h2>Connection</h2><table>"
+        "<tr><th>Firmware</th><td class='val'>%s</td></tr>"
         "<tr><th>WiFi</th><td class='val'>%s</td></tr>"
         "<tr><th>MQTT Broker</th><td class='val'>%s</td></tr>"
         "<tr><th>USB UPS</th><td class='val %s'>%s</td></tr>"
+        "<tr><th>Status LED</th><td class='val'>%s</td></tr>"
         "<tr><th>Publish Interval</th><td class='val'>%lu s</td></tr>"
         "</table></div>",
-        current_config->wifi_ssid,
-        current_config->mqtt_url,
+        fw_info,
+        ssid_esc,
+        url_esc,
         usb_ups_is_connected() ? "online" : "offline",
         usb_ups_is_connected() ? "Connected" : "Disconnected",
+        led_esc,
         (unsigned long)(current_config->publish_interval_ms / 1000));
-    httpd_resp_sendstr_chunk(req, buf);
+    httpd_resp_sendstr_chunk(req, connbuf);
 
     /* Serial Logs */
     httpd_resp_sendstr_chunk(req,
@@ -681,8 +817,8 @@ static esp_err_t hid_handler(httpd_req_t *req)
     }
     httpd_resp_sendstr_chunk(req, line);
 
-    size_t desc_len = 0;
-    const uint8_t *desc = hid_debug_get_descriptor(&desc_len);
+    static uint8_t desc[HID_DBG_DESC_MAX];
+    size_t desc_len = hid_debug_copy_descriptor(desc, sizeof(desc));
 
     snprintf(line, sizeof(line), "# HID REPORT DESCRIPTOR (%u bytes)\n", (unsigned)desc_len);
     httpd_resp_sendstr_chunk(req, line);
@@ -692,11 +828,16 @@ static esp_err_t hid_handler(httpd_req_t *req)
                                       "device STALLed GET_DESCRIPTOR)\n");
     } else {
         for (size_t i = 0; i < desc_len; i += 16) {
-            int pos = snprintf(line, sizeof(line), "%04X  ", (unsigned)i);
-            for (size_t j = 0; j < 16 && i + j < desc_len; j++) {
-                pos += snprintf(line + pos, sizeof(line) - pos, "%02X ", desc[i + j]);
+            int w = snprintf(line, sizeof(line), "%04X  ", (unsigned)i);
+            int pos = (w > 0 && w < (int)sizeof(line)) ? w : (int)sizeof(line) - 1;
+            for (size_t j = 0; j < 16 && i + j < desc_len && pos < (int)sizeof(line) - 4; j++) {
+                w = snprintf(line + pos, sizeof(line) - (size_t)pos, "%02X ", desc[i + j]);
+                if (w > 0) {
+                    int rem = (int)sizeof(line) - pos - 1;
+                    pos += (w < rem) ? w : rem;
+                }
             }
-            snprintf(line + pos, sizeof(line) - pos, "\n");
+            snprintf(line + pos, sizeof(line) - (size_t)pos, "\n");
             httpd_resp_sendstr_chunk(req, line);
         }
     }
@@ -714,16 +855,21 @@ static esp_err_t hid_handler(httpd_req_t *req)
 
     for (int i = 0; i < n; i++) {
         const hid_dbg_report_t *r = &snap[i];
-        int pos = snprintf(line, sizeof(line), "  %02X  %-4s  %2u  %6u  %9.1f    %d  ",
-                           r->report_id,
-                           r->src == HID_DBG_SRC_INTERRUPT ? "INT" : "FEAT",
-                           r->len, (unsigned)r->count,
-                           (now_ms - r->last_seen_ms) / 1000.0f,
-                           r->changed ? 1 : 0);
-        for (int j = 0; j < r->len; j++) {
-            pos += snprintf(line + pos, sizeof(line) - pos, "%02X ", r->data[j]);
+        int w = snprintf(line, sizeof(line), "  %02X  %-4s  %2u  %6u  %9.1f    %d  ",
+                         r->report_id,
+                         r->src == HID_DBG_SRC_INTERRUPT ? "INT" : "FEAT",
+                         r->len, (unsigned)r->count,
+                         (now_ms - r->last_seen_ms) / 1000.0f,
+                         r->changed ? 1 : 0);
+        int pos = (w > 0 && w < (int)sizeof(line)) ? w : (int)sizeof(line) - 1;
+        for (int j = 0; j < r->len && pos < (int)sizeof(line) - 4; j++) {
+            w = snprintf(line + pos, sizeof(line) - (size_t)pos, "%02X ", r->data[j]);
+            if (w > 0) {
+                int rem = (int)sizeof(line) - pos - 1;
+                pos += (w < rem) ? w : rem;
+            }
         }
-        snprintf(line + pos, sizeof(line) - pos, "\n");
+        snprintf(line + pos, sizeof(line) - (size_t)pos, "\n");
         httpd_resp_sendstr_chunk(req, line);
     }
 
@@ -764,7 +910,8 @@ static esp_err_t hid_handler(httpd_req_t *req)
     }
 
     /* What the parser made of it, so a wrong bit shows up next to its cause. */
-    const ups_metrics_t *m = apc_hid_get_metrics();
+    ups_metrics_t m;
+    apc_hid_get_metrics_snapshot(&m);
 
     /* ── Shadow decode ───────────────────────────────────────────────────
      * The descriptor-driven decode next to the hand-written one. MQTT still
@@ -780,12 +927,12 @@ static esp_err_t hid_handler(httpd_req_t *req)
             "# MQTT publishes the hand-written column while shadow mode is on.\n");
 
         struct { const char *name; float a; float b; float tol; } cmp[] = {
-            { "battery_charge",   m->battery_charge,   g->battery_charge,   0.5f },
-            { "battery_runtime",  m->battery_runtime,  g->battery_runtime,  1.0f },
-            { "battery_voltage",  m->battery_voltage,  g->battery_voltage,  0.05f },
-            { "input_voltage",    m->input_voltage,    g->input_voltage,    0.5f },
-            { "load_percent",     m->load_percent,     g->load_percent,     0.5f },
-            { "nominal_power",    m->nominal_power,    g->nominal_power,    0.5f },
+            { "battery_charge",   m.battery_charge,   g->battery_charge,   0.5f },
+            { "battery_runtime",  m.battery_runtime,  g->battery_runtime,  1.0f },
+            { "battery_voltage",  m.battery_voltage,  g->battery_voltage,  0.05f },
+            { "input_voltage",    m.input_voltage,    g->input_voltage,    0.5f },
+            { "load_percent",     m.load_percent,     g->load_percent,     0.5f },
+            { "nominal_power",    m.nominal_power,    g->nominal_power,    0.5f },
         };
         for (unsigned i = 0; i < sizeof(cmp) / sizeof(cmp[0]); i++) {
             float d = cmp[i].a - cmp[i].b;
@@ -797,12 +944,12 @@ static esp_err_t hid_handler(httpd_req_t *req)
         }
 
         struct { const char *name; bool a; bool b; } flags[] = {
-            { "online",          m->status.online,          g->status.online },
-            { "charging",        m->status.charging,        g->status.charging },
-            { "discharging",     m->status.discharging,     g->status.discharging },
-            { "low_battery",     m->status.low_battery,     g->status.low_battery },
-            { "overload",        m->status.overload,        g->status.overload },
-            { "replace_battery", m->status.replace_battery, g->status.replace_battery },
+            { "online",          m.status.online,          g->status.online },
+            { "charging",        m.status.charging,        g->status.charging },
+            { "discharging",     m.status.discharging,     g->status.discharging },
+            { "low_battery",     m.status.low_battery,     g->status.low_battery },
+            { "overload",        m.status.overload,        g->status.overload },
+            { "replace_battery", m.status.replace_battery, g->status.replace_battery },
         };
         for (unsigned i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
             snprintf(line, sizeof(line), "  %-18s %10d | %10d  %s\n",
@@ -817,18 +964,18 @@ static esp_err_t hid_handler(httpd_req_t *req)
              "\n# IDENTITY (USB string descriptors, not the report descriptor)\n"
              "manufacturer = %s\nmodel        = %s\nserial       = %s\n"
              "firmware     = %s\nchemistry    = %s\n",
-             m->ups_manufacturer, m->ups_model, m->ups_serial,
-             m->firmware_version, m->battery_type);
+             m.ups_manufacturer, m.ups_model, m.ups_serial,
+             m.firmware_version, m.battery_type);
     httpd_resp_sendstr_chunk(req, ident);
     snprintf(line, sizeof(line),
              "\n# DECODED\nstatus=%s charge=%.0f%% runtime=%.0fs "
              "low_charge_thr=%.0f%% low_runtime_thr=%.0fs\n"
              "flags: OL=%d DISCHRG=%d CHRG=%d LB=%d OVER=%d RB=%d BOOST=%d TRIM=%d\n",
-             m->status_string, m->battery_charge, m->battery_runtime,
-             m->low_battery_charge_threshold, m->low_battery_runtime_threshold,
-             m->status.online, m->status.discharging, m->status.charging,
-             m->status.low_battery, m->status.overload, m->status.replace_battery,
-             m->status.boost, m->status.trim);
+             m.status_string, m.battery_charge, m.battery_runtime,
+             m.low_battery_charge_threshold, m.low_battery_runtime_threshold,
+             m.status.online, m.status.discharging, m.status.charging,
+             m.status.low_battery, m.status.overload, m.status.replace_battery,
+             m.status.boost, m.status.trim);
     httpd_resp_sendstr_chunk(req, line);
 
     httpd_resp_sendstr_chunk(req, NULL);
@@ -839,13 +986,33 @@ static esp_err_t hid_handler(httpd_req_t *req)
 
 static esp_err_t save_handler(httpd_req_t *req)
 {
-    char body[512];
-    int recv_len = httpd_req_recv(req, body, sizeof(body) - 1);
-    if (recv_len <= 0) {
+    char body[1024];
+    if (req->content_len <= 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No data received");
         return ESP_FAIL;
     }
-    body[recv_len] = '\0';
+    if (req->content_len >= (int)sizeof(body)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Form too large");
+        return ESP_FAIL;
+    }
+
+    int received = 0;
+    int timeouts = 0;
+    while (received < req->content_len) {
+        int r = httpd_req_recv(req, body + received, req->content_len - received);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts <= 3) continue;
+            httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, "Receive timeout");
+            return ESP_FAIL;
+        }
+        timeouts = 0;
+        if (r <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Receive failed");
+            return ESP_FAIL;
+        }
+        received += r;
+    }
+    body[received] = '\0';
 
     app_config_t new_config = *current_config;
     char val[128];
@@ -876,6 +1043,29 @@ static esp_err_t save_handler(httpd_req_t *req)
         sanitize_slug(new_config.device_slug, val, sizeof(new_config.device_slug));
     if (get_form_value(body, "device_name", val, sizeof(val)))
         sanitize_name(new_config.device_name, val, sizeof(new_config.device_name));
+    if (get_form_value(body, "led_mode", val, sizeof(val))) {
+        if (strcmp(val, "off") == 0) {
+            new_config.led_enabled = false;
+        } else if (strcmp(val, "ws2812") == 0) {
+            new_config.led_enabled = true;
+            new_config.led_ws2812 = true;
+            new_config.led_active_low = false;
+        } else if (strcmp(val, "gpio_high") == 0) {
+            new_config.led_enabled = true;
+            new_config.led_ws2812 = false;
+            new_config.led_active_low = false;
+        } else if (strcmp(val, "gpio_low") == 0) {
+            new_config.led_enabled = true;
+            new_config.led_ws2812 = false;
+            new_config.led_active_low = true;
+        }
+    }
+    if (get_form_value(body, "led_gpio", val, sizeof(val))) {
+        int g = atoi(val);
+        if (led_status_pin_is_safe(g)) {
+            new_config.led_gpio = (int8_t)g;
+        }
+    }
 
     esp_err_t err = config_save(&new_config);
     if (err != ESP_OK) {

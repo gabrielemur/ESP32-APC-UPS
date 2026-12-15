@@ -4,21 +4,44 @@
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "apc_hid_parser";
 static ups_metrics_t current_metrics = {0};
+static SemaphoreHandle_t metrics_mutex = NULL;
+
+static bool metrics_lock(void)
+{
+    if (metrics_mutex == NULL) {
+        return false;
+    }
+    return xSemaphoreTake(metrics_mutex, pdMS_TO_TICKS(100)) == pdTRUE;
+}
+
+static void metrics_unlock(bool locked)
+{
+    if (locked && metrics_mutex != NULL) {
+        xSemaphoreGive(metrics_mutex);
+    }
+}
 
 void apc_hid_parser_init(void)
 {
+    if (metrics_mutex == NULL) {
+        metrics_mutex = xSemaphoreCreateMutex();
+    }
+
+    bool locked = metrics_lock();
     memset(&current_metrics, 0, sizeof(ups_metrics_t));
     current_metrics.valid = false;
 
     // Set default values
-    strcpy(current_metrics.driver_name, "esp32-usb-hid");
-    strcpy(current_metrics.driver_version, "1.0.0");
-    strcpy(current_metrics.driver_state, "running");
-    strcpy(current_metrics.battery_type, "PbAc");
-    strcpy(current_metrics.power_failure_status, "OK");
+    strlcpy(current_metrics.driver_name, "esp32-usb-hid", sizeof(current_metrics.driver_name));
+    strlcpy(current_metrics.driver_version, "1.0.0", sizeof(current_metrics.driver_version));
+    strlcpy(current_metrics.driver_state, "running", sizeof(current_metrics.driver_state));
+    strlcpy(current_metrics.battery_type, "PbAc", sizeof(current_metrics.battery_type));
+    strlcpy(current_metrics.power_failure_status, "OK", sizeof(current_metrics.power_failure_status));
+    metrics_unlock(locked);
 
     ESP_LOGI(TAG, "🔋 APC HID parser initialized");
 }
@@ -43,6 +66,7 @@ void apc_hid_set_string(apc_string_id_t which, const char *value)
     if (clean[0] == '\0') return;
     value = clean;
 
+    bool locked = metrics_lock();
     switch (which) {
         case APC_STR_MANUFACTURER:
             strlcpy(current_metrics.ups_manufacturer, value,
@@ -91,6 +115,7 @@ void apc_hid_set_string(apc_string_id_t which, const char *value)
                     sizeof(current_metrics.firmware_version));
             break;
     }
+    metrics_unlock(locked);
     ESP_LOGI(TAG, "🏷️  String[%d] = \"%s\"", (int)which, value);
 }
 
@@ -102,7 +127,7 @@ static void log_hex_dump(const char *prefix, const uint8_t *data, size_t length)
     int hex_pos = 0;
     int ascii_pos = 0;
 
-    for (size_t i = 0; i < length && hex_pos < sizeof(hex_str) - 4; i++) {
+    for (size_t i = 0; i < length && hex_pos < (int)sizeof(hex_str) - 4 && ascii_pos < (int)sizeof(ascii_str) - 1; i++) {
         hex_pos += snprintf(hex_str + hex_pos, sizeof(hex_str) - hex_pos, "%02X ", data[i]);
         ascii_str[ascii_pos++] = (data[i] >= 32 && data[i] <= 126) ? data[i] : '.';
     }
@@ -141,6 +166,7 @@ bool apc_hid_parse_report(uint8_t report_id, const uint8_t *data, size_t length,
 
     // Use current_metrics if metrics pointer is NULL
     ups_metrics_t *target = (metrics != NULL) ? metrics : &current_metrics;
+    bool locked = (target == &current_metrics) ? metrics_lock() : false;
     bool updated = false;
 
     ESP_LOGI(TAG, "🔍 PARSING LOGIC:");
@@ -358,8 +384,8 @@ bool apc_hid_parse_report(uint8_t report_id, const uint8_t *data, size_t length,
                 const char *beeper_state[] = {"disabled", "enabled", "muted"};
                 uint8_t beeper_val = data[1];
                 if (beeper_val >= 1 && beeper_val <= 3) {
-                    strncpy(target->beeper_status, beeper_state[beeper_val - 1],
-                            sizeof(target->beeper_status) - 1);
+                    strlcpy(target->beeper_status, beeper_state[beeper_val - 1],
+                            sizeof(target->beeper_status));
                     ESP_LOGI(TAG, "   └─ Beeper: %s", target->beeper_status);
                     updated = true;
                 } else {
@@ -382,8 +408,8 @@ bool apc_hid_parse_report(uint8_t report_id, const uint8_t *data, size_t length,
                 };
                 uint8_t test_val = data[1];
                 if (test_val >= 1 && test_val <= 7) {
-                    strncpy(target->self_test_result, test_results[test_val - 1],
-                            sizeof(target->self_test_result) - 1);
+                    strlcpy(target->self_test_result, test_results[test_val - 1],
+                            sizeof(target->self_test_result));
                     ESP_LOGI(TAG, "   └─ Result: %s", target->self_test_result);
                 } else {
                     snprintf(target->self_test_result, sizeof(target->self_test_result),
@@ -521,7 +547,7 @@ bool apc_hid_parse_report(uint8_t report_id, const uint8_t *data, size_t length,
                 const char *sensitivity[] = {"low", "medium", "high"};
                 uint8_t sens_val = data[1];
                 if (sens_val < 3) {
-                    strncpy(target->input_sensitivity, sensitivity[sens_val], sizeof(target->input_sensitivity) - 1);
+                    strlcpy(target->input_sensitivity, sensitivity[sens_val], sizeof(target->input_sensitivity));
                     ESP_LOGI(TAG, "   └─ Sensitivity: %s", target->input_sensitivity);
                     updated = true;
                 }
@@ -631,7 +657,7 @@ bool apc_hid_parse_report(uint8_t report_id, const uint8_t *data, size_t length,
 
         case 0x60:  // Firmware version (part of string)
             ESP_LOGI(TAG, "   Type: Firmware Version");
-            if (length >= 2) {
+            if (length >= 3) {
                 // Firmware version is often split across multiple reports or encoded
                 snprintf(target->firmware_version, sizeof(target->firmware_version), "%d.%d", data[1], data[2]);
                 ESP_LOGI(TAG, "   └─ Version: %s", target->firmware_version);
@@ -666,6 +692,7 @@ bool apc_hid_parse_report(uint8_t report_id, const uint8_t *data, size_t length,
         ESP_LOGI(TAG, "═══════════════════════════════════════════");
     }
 
+    metrics_unlock(locked);
     return updated;
 }
 
@@ -674,8 +701,67 @@ const ups_metrics_t* apc_hid_get_metrics(void)
     return &current_metrics;
 }
 
+bool apc_hid_get_metrics_snapshot(ups_metrics_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    bool locked = metrics_lock();
+    *out = current_metrics;
+    metrics_unlock(locked);
+    return out->valid;
+}
+
+void apc_hid_set_metrics(const ups_metrics_t *metrics)
+{
+    if (metrics == NULL) {
+        return;
+    }
+
+    bool locked = metrics_lock();
+    current_metrics = *metrics;
+
+    if (current_metrics.driver_name[0] == '\0') {
+        strlcpy(current_metrics.driver_name, "esp32-usb-hid", sizeof(current_metrics.driver_name));
+    }
+    if (current_metrics.driver_version[0] == '\0') {
+        strlcpy(current_metrics.driver_version, "1.0.0", sizeof(current_metrics.driver_version));
+    }
+    if (current_metrics.driver_state[0] == '\0') {
+        strlcpy(current_metrics.driver_state, "running", sizeof(current_metrics.driver_state));
+    }
+    if (current_metrics.battery_type[0] == '\0') {
+        strlcpy(current_metrics.battery_type, "PbAc", sizeof(current_metrics.battery_type));
+    }
+    if (current_metrics.power_failure_status[0] == '\0') {
+        strlcpy(current_metrics.power_failure_status, "OK", sizeof(current_metrics.power_failure_status));
+    }
+
+    current_metrics.last_update_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    current_metrics.valid = true;
+    apc_hid_format_status(&current_metrics.status, current_metrics.status_string,
+                          sizeof(current_metrics.status_string));
+    metrics_unlock(locked);
+}
+
+void apc_hid_invalidate_metrics(void)
+{
+    bool locked = metrics_lock();
+    current_metrics.valid = false;
+    current_metrics.ups_manufacturer[0] = '\0';
+    current_metrics.ups_model[0] = '\0';
+    current_metrics.ups_serial[0] = '\0';
+    current_metrics.firmware_version[0] = '\0';
+    current_metrics.status_string[0] = '\0';
+    memset(&current_metrics.status, 0, sizeof(current_metrics.status));
+    metrics_unlock(locked);
+}
+
 void apc_hid_format_status(const ups_status_t *status, char *buffer, size_t buffer_size)
 {
+    if (status == NULL || buffer == NULL || buffer_size == 0) {
+        return;
+    }
     buffer[0] = '\0';
 
     if (status->online) {

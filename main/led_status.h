@@ -14,8 +14,9 @@ typedef enum {
     LED_STATE_WIFI_UP,        /* solid red: joined the network */
 } led_state_t;
 
-esp_err_t led_status_init(void);
+esp_err_t led_status_init(bool enabled, int gpio, bool ws2812, bool active_low);
 void      led_status_set(led_state_t state);
+bool      led_status_pin_is_safe(int gpio);
 
 /* Runtime probing. */
 esp_err_t   led_status_reinit(int gpio, bool ws2812);  /* rebind to another pin */

@@ -11,3 +11,7 @@ CONFIG_MQTT_PUBLISH_INTERVAL_MS=60000
 # Browsers send far more than the 512-byte default in request headers, which
 # made POST /save fail with 431 "header too long" from the web UI.
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
+CONFIG_STATUS_LED_ENABLED=y
+CONFIG_STATUS_LED_WS2812=y
+CONFIG_STATUS_LED_GPIO=48
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

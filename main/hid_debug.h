@@ -37,6 +37,9 @@ typedef struct {
     bool     changed;                   /* payload differed from the previous one */
 } hid_dbg_report_t;
 
+/* Initialize synchronization lock before tasks access hid_debug. */
+void hid_debug_init(void);
+
 /* Record one raw report. Safe to call from the USB task. */
 void hid_debug_record(uint8_t report_id, const uint8_t *data, size_t len, hid_dbg_src_t src);
 
@@ -44,6 +47,7 @@ void hid_debug_record(uint8_t report_id, const uint8_t *data, size_t len, hid_db
 void hid_debug_set_descriptor(const uint8_t *data, size_t len);
 
 const uint8_t *hid_debug_get_descriptor(size_t *len_out);
+size_t hid_debug_copy_descriptor(uint8_t *out, size_t max_out);
 
 /* Snapshot of the report table. Returns number of entries written. */
 int hid_debug_get_reports(hid_dbg_report_t *out, int max_out);

@@ -9,12 +9,14 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_ota_ops.h"
 #include "nvs_flash.h"
 #include "mqtt_client.h"
 
 #include "wifi_manager.h"
 #include "mqtt_manager.h"
 #include "apc_hid_parser.h"
+#include "hid_debug.h"
 #include "usb_host_manager.h"
 #include "http_server.h"
 #include "led_status.h"
@@ -23,17 +25,8 @@
 static const char *TAG = "main";
 static app_config_t app_config;
 
-// Task to publish UPS metrics periodically
-static void mqtt_publish_task(void *arg)
+static void publish_ha_discovery(void)
 {
-    ESP_LOGI(TAG, "📊 MQTT publish task started");
-
-    // Wait for MQTT connection
-    while (!mqtt_is_connected()) {
-        ESP_LOGI(TAG, "Waiting for MQTT connection...");
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-
     // Publish Home Assistant discovery configs
     ESP_LOGI(TAG, "📡 Publishing MQTT discovery configs...");
     ESP_LOGI(TAG, "💡 Each UPS bridge has unique device ID based on MAC address");
@@ -82,154 +75,162 @@ static void mqtt_publish_task(void *arg)
     mqtt_publish_discovery("driver_version", "Driver Version", NULL, NULL);
     mqtt_publish_discovery("driver_state", "Driver State", NULL, NULL);
     mqtt_publish_discovery("power_failure", "Power Failure", NULL, NULL);
+}
 
-    vTaskDelay(pdMS_TO_TICKS(2000));
+// Task to publish UPS metrics periodically
+static void mqtt_publish_task(void *arg)
+{
+    (void)arg;
+    ESP_LOGI(TAG, "📊 MQTT publish task started");
+
+    bool discovery_sent = false;
+    bool discovery_has_usb_ident = false;
+    bool was_connected = false;
 
     while (1) {
-        if (mqtt_is_connected()) {
-            const ups_metrics_t *metrics = apc_hid_get_metrics();
-            
-            if (metrics->valid) {
-                ESP_LOGI(TAG, "═══════════════════════════════════════════");
-                ESP_LOGI(TAG, "📤 PUBLISHING TO MQTT");
-                ESP_LOGI(TAG, "   Broker: %s", app_config.mqtt_url);
-                ESP_LOGI(TAG, "   Base Topic: homeassistant/sensor/apc_ups");
-                ESP_LOGI(TAG, "");
-
-                // Publish key metrics with detailed logging
-                ESP_LOGI(TAG, "   📊 battery_charge → %.1f%%", metrics->battery_charge);
-                mqtt_publish_metric("battery_charge", metrics->battery_charge, "%");
-
-                ESP_LOGI(TAG, "   ⏱️  battery_runtime → %.0f seconds (%.1f min)",
-                         metrics->battery_runtime, metrics->battery_runtime / 60.0f);
-                mqtt_publish_metric("battery_runtime", metrics->battery_runtime, "s");
-
-                ESP_LOGI(TAG, "   🔋 battery_voltage → %.1fV", metrics->battery_voltage);
-                mqtt_publish_metric("battery_voltage", metrics->battery_voltage, "V");
-
-                // Battery additional metrics
-                if (metrics->battery_nominal_voltage > 0) {
-                    mqtt_publish_metric("battery_voltage_nominal", metrics->battery_nominal_voltage, "V");
-                }
-                if (metrics->low_battery_runtime_threshold > 0) {
-                    mqtt_publish_metric("battery_runtime_low", metrics->low_battery_runtime_threshold, "s");
-                }
-                if (metrics->low_battery_charge_threshold > 0) {
-                    mqtt_publish_metric("battery_charge_low", metrics->low_battery_charge_threshold, "%");
-                }
-                if (metrics->battery_warning_threshold > 0) {
-                    mqtt_publish_metric("battery_charge_warning", metrics->battery_warning_threshold, "%");
-                }
-                if (strlen(metrics->battery_type) > 0) {
-                    mqtt_publish_string("battery_type", metrics->battery_type);
-                }
-                if (strlen(metrics->battery_mfr_date) > 0) {
-                    mqtt_publish_string("battery_mfr_date", metrics->battery_mfr_date);
-                }
-
-                ESP_LOGI(TAG, "   ⚡ input_voltage → %.1fV", metrics->input_voltage);
-                mqtt_publish_metric("input_voltage", metrics->input_voltage, "V");
-
-                // Input power additional metrics
-                if (metrics->input_voltage_nominal > 0) {
-                    mqtt_publish_metric("input_voltage_nominal", metrics->input_voltage_nominal, "V");
-                }
-                // input_frequency removed - hardware doesn't support
-                // if (metrics->input_frequency > 0) {
-                //     ESP_LOGI(TAG, "   〰️ input_frequency → %.1fHz", metrics->input_frequency);
-                //     mqtt_publish_metric("input_frequency", metrics->input_frequency, "Hz");
-                // }
-                if (metrics->low_voltage_transfer > 0) {
-                    mqtt_publish_metric("input_transfer_low", metrics->low_voltage_transfer, "V");
-                }
-                if (metrics->high_voltage_transfer > 0) {
-                    mqtt_publish_metric("input_transfer_high", metrics->high_voltage_transfer, "V");
-                }
-                if (strlen(metrics->input_sensitivity) > 0) {
-                    mqtt_publish_string("input_sensitivity", metrics->input_sensitivity);
-                }
-                if (strlen(metrics->last_transfer_reason) > 0) {
-                    mqtt_publish_string("input_transfer_reason", metrics->last_transfer_reason);
-                }
-
-                ESP_LOGI(TAG, "   📈 load_percent → %.1f%%", metrics->load_percent);
-                mqtt_publish_metric("load_percent", metrics->load_percent, "%");
-
-                // Output/Load additional metrics
-                // output_voltage removed - hardware doesn't support
-                // if (metrics->output_voltage > 0) {
-                //     ESP_LOGI(TAG, "   ⚡ output_voltage → %.1fV", metrics->output_voltage);
-                //     mqtt_publish_metric("output_voltage", metrics->output_voltage, "V");
-                // }
-                if (metrics->nominal_power > 0) {
-                    ESP_LOGI(TAG, "   ⚡ nominal_power → %.0fW", metrics->nominal_power);
-                    mqtt_publish_metric("nominal_power", metrics->nominal_power, "W");
-                }
-
-                ESP_LOGI(TAG, "   🚦 status → %s", metrics->status_string);
-                mqtt_publish_string("status", metrics->status_string);
-
-                // UPS configuration and timers
-                if (strlen(metrics->beeper_status) > 0) {
-                    mqtt_publish_string("beeper_status", metrics->beeper_status);
-                }
-                // Note: Report 0x11 is battery_charge_low, not shutdown_delay
-                // Shutdown delay configuration not available in HID reports
-                // (NUT gets it from different source or doesn't expose it)
-
-                // Publish delay_before_reboot (Report 0x13) - configuration value
-                if (metrics->delay_before_reboot > 0) {
-                    mqtt_publish_metric("delay_reboot", metrics->delay_before_reboot, "s");
-                }
-
-                // Shutdown timer (Report 0x15 = Power page 0x57 DelayBeforeShutdown).
-                // Can be negative (-1 = not active).
-                mqtt_publish_metric("shutdown_timer", metrics->shutdown_timer, "s");
-
-                // No reboot_timer: report 0x17 turned out to be
-                // PowerSummary.RemainingTimeLimit, and this UPS exposes no
-                // DelayBeforeReboot usage anywhere in its report descriptor.
-                // Publishing a hardcoded 0 would just look like a live reading.
-
-                // Self-test result
-                if (strlen(metrics->self_test_result) > 0) {
-                    mqtt_publish_string("self_test_result", metrics->self_test_result);
-                }
-
-                // Device information
-                if (strlen(metrics->firmware_version) > 0) {
-                    mqtt_publish_string("firmware_version", metrics->firmware_version);
-                }
-                if (strlen(metrics->ups_serial) > 0) {
-                    mqtt_publish_string("ups_serial", metrics->ups_serial);
-                }
-                if (strlen(metrics->driver_name) > 0) {
-                    mqtt_publish_string("driver_name", metrics->driver_name);
-                }
-                if (strlen(metrics->driver_version) > 0) {
-                    mqtt_publish_string("driver_version", metrics->driver_version);
-                }
-                if (strlen(metrics->driver_state) > 0) {
-                    mqtt_publish_string("driver_state", metrics->driver_state);
-                }
-                if (strlen(metrics->power_failure_status) > 0) {
-                    mqtt_publish_string("power_failure", metrics->power_failure_status);
-                }
-
-                ESP_LOGI(TAG, "");
-                ESP_LOGI(TAG, "✅ MQTT PUBLISH COMPLETE");
-                ESP_LOGI(TAG, "🔋 Summary: %s | Battery: %.0f%% | Load: %.0f%%",
-                         metrics->status_string,
-                         metrics->battery_charge,
-                         metrics->load_percent);
-                ESP_LOGI(TAG, "═══════════════════════════════════════════");
+        if (!mqtt_is_connected()) {
+            if (!discovery_sent) {
+                ESP_LOGI(TAG, "Waiting for MQTT connection...");
             } else {
-                ESP_LOGW(TAG, "⚠️ No valid UPS metrics available");
+                ESP_LOGW(TAG, "⚠️ MQTT not connected, skipping publish");
             }
-        } else {
-            ESP_LOGW(TAG, "⚠️ MQTT not connected, skipping publish");
+            was_connected = false;
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
         }
-        
+
+        ups_metrics_t metrics;
+        apc_hid_get_metrics_snapshot(&metrics);
+
+        bool has_usb_ident = (metrics.ups_manufacturer[0] != '\0' ||
+                              metrics.ups_model[0] != '\0');
+        if (!discovery_sent || !was_connected || (has_usb_ident && !discovery_has_usb_ident)) {
+            publish_ha_discovery();
+            discovery_sent = true;
+            discovery_has_usb_ident = has_usb_ident;
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+        was_connected = true;
+
+        if (metrics.valid) {
+            ESP_LOGI(TAG, "═══════════════════════════════════════════");
+            ESP_LOGI(TAG, "📤 PUBLISHING TO MQTT");
+            ESP_LOGI(TAG, "   Broker: %s", app_config.mqtt_url);
+            ESP_LOGI(TAG, "   Base Topic: homeassistant/sensor/apc_ups");
+            ESP_LOGI(TAG, "");
+
+            // Publish key metrics with detailed logging
+            ESP_LOGI(TAG, "   📊 battery_charge → %.1f%%", metrics.battery_charge);
+            mqtt_publish_metric("battery_charge", metrics.battery_charge, "%");
+
+            ESP_LOGI(TAG, "   ⏱️  battery_runtime → %.0f seconds (%.1f min)",
+                     metrics.battery_runtime, metrics.battery_runtime / 60.0f);
+            mqtt_publish_metric("battery_runtime", metrics.battery_runtime, "s");
+
+            ESP_LOGI(TAG, "   🔋 battery_voltage → %.1fV", metrics.battery_voltage);
+            mqtt_publish_metric("battery_voltage", metrics.battery_voltage, "V");
+
+            // Battery additional metrics
+            if (metrics.battery_nominal_voltage > 0) {
+                mqtt_publish_metric("battery_voltage_nominal", metrics.battery_nominal_voltage, "V");
+            }
+            if (metrics.low_battery_runtime_threshold > 0) {
+                mqtt_publish_metric("battery_runtime_low", metrics.low_battery_runtime_threshold, "s");
+            }
+            if (metrics.low_battery_charge_threshold > 0) {
+                mqtt_publish_metric("battery_charge_low", metrics.low_battery_charge_threshold, "%");
+            }
+            if (metrics.battery_warning_threshold > 0) {
+                mqtt_publish_metric("battery_charge_warning", metrics.battery_warning_threshold, "%");
+            }
+            if (strlen(metrics.battery_type) > 0) {
+                mqtt_publish_string("battery_type", metrics.battery_type);
+            }
+            if (strlen(metrics.battery_mfr_date) > 0) {
+                mqtt_publish_string("battery_mfr_date", metrics.battery_mfr_date);
+            }
+
+            ESP_LOGI(TAG, "   ⚡ input_voltage → %.1fV", metrics.input_voltage);
+            mqtt_publish_metric("input_voltage", metrics.input_voltage, "V");
+
+            // Input power additional metrics
+            if (metrics.input_voltage_nominal > 0) {
+                mqtt_publish_metric("input_voltage_nominal", metrics.input_voltage_nominal, "V");
+            }
+            if (metrics.low_voltage_transfer > 0) {
+                mqtt_publish_metric("input_transfer_low", metrics.low_voltage_transfer, "V");
+            }
+            if (metrics.high_voltage_transfer > 0) {
+                mqtt_publish_metric("input_transfer_high", metrics.high_voltage_transfer, "V");
+            }
+            if (strlen(metrics.input_sensitivity) > 0) {
+                mqtt_publish_string("input_sensitivity", metrics.input_sensitivity);
+            }
+            if (strlen(metrics.last_transfer_reason) > 0) {
+                mqtt_publish_string("input_transfer_reason", metrics.last_transfer_reason);
+            }
+
+            ESP_LOGI(TAG, "   📈 load_percent → %.1f%%", metrics.load_percent);
+            mqtt_publish_metric("load_percent", metrics.load_percent, "%");
+
+            if (metrics.nominal_power > 0) {
+                ESP_LOGI(TAG, "   ⚡ nominal_power → %.0fW", metrics.nominal_power);
+                mqtt_publish_metric("nominal_power", metrics.nominal_power, "W");
+            }
+
+            ESP_LOGI(TAG, "   🚦 status → %s", metrics.status_string);
+            mqtt_publish_string("status", metrics.status_string);
+
+            // UPS configuration and timers
+            if (strlen(metrics.beeper_status) > 0) {
+                mqtt_publish_string("beeper_status", metrics.beeper_status);
+            }
+
+            // Publish delay_before_reboot (Report 0x13) - configuration value
+            if (metrics.delay_before_reboot > 0) {
+                mqtt_publish_metric("delay_reboot", metrics.delay_before_reboot, "s");
+            }
+
+            // Shutdown timer (Report 0x15 = Power page 0x57 DelayBeforeShutdown).
+            // Can be negative (-1 = not active).
+            mqtt_publish_metric("shutdown_timer", metrics.shutdown_timer, "s");
+
+            // Self-test result
+            if (strlen(metrics.self_test_result) > 0) {
+                mqtt_publish_string("self_test_result", metrics.self_test_result);
+            }
+
+            // Device information
+            if (strlen(metrics.firmware_version) > 0) {
+                mqtt_publish_string("firmware_version", metrics.firmware_version);
+            }
+            if (strlen(metrics.ups_serial) > 0) {
+                mqtt_publish_string("ups_serial", metrics.ups_serial);
+            }
+            if (strlen(metrics.driver_name) > 0) {
+                mqtt_publish_string("driver_name", metrics.driver_name);
+            }
+            if (strlen(metrics.driver_version) > 0) {
+                mqtt_publish_string("driver_version", metrics.driver_version);
+            }
+            if (strlen(metrics.driver_state) > 0) {
+                mqtt_publish_string("driver_state", metrics.driver_state);
+            }
+            if (strlen(metrics.power_failure_status) > 0) {
+                mqtt_publish_string("power_failure", metrics.power_failure_status);
+            }
+
+            ESP_LOGI(TAG, "");
+            ESP_LOGI(TAG, "✅ MQTT PUBLISH COMPLETE");
+            ESP_LOGI(TAG, "🔋 Summary: %s | Battery: %.0f%% | Load: %.0f%%",
+                     metrics.status_string,
+                     metrics.battery_charge,
+                     metrics.load_percent);
+            ESP_LOGI(TAG, "═══════════════════════════════════════════");
+        } else {
+            ESP_LOGW(TAG, "⚠️ No valid UPS metrics available");
+        }
+
         vTaskDelay(pdMS_TO_TICKS(app_config.publish_interval_ms));
     }
 }
@@ -237,35 +238,34 @@ static void mqtt_publish_task(void *arg)
 // Simulated UPS data task (for testing without USB device)
 static void simulate_ups_data_task(void *arg)
 {
+    (void)arg;
     ESP_LOGI(TAG, "🧪 Simulated UPS data task started (for testing)");
-    
-    ups_metrics_t test_metrics = {
-        .battery_charge = 100.0f,
-        .battery_voltage = 13.7f,
-        .battery_runtime = 2420.0f,
-        .input_voltage = 121.0f,
-        .load_percent = 14.0f,
-        .status = {
-            .online = true,
-            .discharging = false,
-            .charging = false,
-            .low_battery = false,
-        },
-        .valid = true,
+
+    ups_metrics_t test_metrics;
+    apc_hid_get_metrics_snapshot(&test_metrics);
+    strlcpy(test_metrics.driver_state, "simulated", sizeof(test_metrics.driver_state));
+    test_metrics.battery_charge = 100.0f;
+    test_metrics.battery_voltage = 13.7f;
+    test_metrics.battery_runtime = 2420.0f;
+    test_metrics.input_voltage = 121.0f;
+    test_metrics.load_percent = 14.0f;
+    test_metrics.status = (ups_status_t){
+        .online = true,
+        .discharging = false,
+        .charging = false,
+        .low_battery = false,
     };
-    
-    apc_hid_format_status(&test_metrics.status, test_metrics.status_string, 
-                         sizeof(test_metrics.status_string));
-    
+    test_metrics.valid = true;
+
     while (1) {
         // Simulate slight variations
         test_metrics.battery_charge = 95.0f + (esp_random() % 6);
         test_metrics.load_percent = 10.0f + (esp_random() % 10);
         test_metrics.input_voltage = 118.0f + ((esp_random() % 5) * 0.5f);
-        
-        // Update metrics
-        apc_hid_parse_report(0x0C, (uint8_t*)&test_metrics, sizeof(test_metrics), &test_metrics);
-        
+
+        // Publish simulated metrics directly (do not feed struct bytes to HID report parser)
+        apc_hid_set_metrics(&test_metrics);
+
         vTaskDelay(pdMS_TO_TICKS(CONFIG_UPS_POLL_INTERVAL_MS));
     }
 }
@@ -290,6 +290,15 @@ static const char *reset_reason_str(esp_reset_reason_t r)
         case ESP_RST_EXT:      return "external reset pin";
         default:               return "unknown";
     }
+}
+
+static bool ota_is_pending_verify(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    return (running != NULL &&
+            esp_ota_get_state_partition(running, &state) == ESP_OK &&
+            state == ESP_OTA_IMG_PENDING_VERIFY);
 }
 
 void app_main(void)
@@ -328,14 +337,21 @@ void app_main(void)
              app_config.wifi_ssid, app_config.mqtt_url,
              (unsigned long)app_config.publish_interval_ms);
 
-    // Initialize HID parser
-    apc_hid_parser_init();
+    const bool pending_verify = ota_is_pending_verify();
+    if (pending_verify) {
+        const esp_partition_t *running = esp_ota_get_running_partition();
+        ESP_LOGW(TAG, "🔄 OTA boot pending verification on partition '%s'",
+                 running ? running->label : "?");
+    }
 
-#if CONFIG_STATUS_LED_ENABLED
+    // Initialize HID parser and debug ring lock
+    apc_hid_parser_init();
+    hid_debug_init();
+
     /* Starts in the slow red pulse; goes solid once WiFi is up. */
-    led_status_init();
+    led_status_init(app_config.led_enabled, app_config.led_gpio,
+                    app_config.led_ws2812, app_config.led_active_low);
     led_status_set(LED_STATE_WIFI_DOWN);
-#endif
 
     /* Two ways into the config portal: nothing was ever saved to NVS, or the
      * saved network refuses us for WIFI_MAX_RETRY attempts. */
@@ -349,6 +365,11 @@ void app_main(void)
         ESP_ERROR_CHECK(wifi_connect_sta(app_config.wifi_ssid, app_config.wifi_pass));
 
         if (wifi_wait_connected(60000) != ESP_OK) {
+            if (pending_verify) {
+                ESP_LOGE(TAG, "❌ OTA verification failed: could not join saved WiFi — rolling back");
+                esp_ota_mark_app_invalid_rollback_and_reboot();
+                ESP_LOGW(TAG, "⚠️ Rollback unavailable (no valid previous slot), falling back to portal");
+            }
             ESP_LOGW(TAG, "🛜  Could not join \"%s\" — starting SoftAP portal",
                      app_config.wifi_ssid);
             start_portal = true;
@@ -357,28 +378,41 @@ void app_main(void)
 
     if (start_portal) {
         ESP_ERROR_CHECK(wifi_start_portal());
-        http_server_start(&app_config);
+        esp_err_t http_err = http_server_start(&app_config);
         ESP_LOGW(TAG, "════════════ CONFIG PORTAL ════════════");
         ESP_LOGW(TAG, "  Join open WiFi \"%s\"", wifi_portal_ssid());
         ESP_LOGW(TAG, "  Then browse to http://192.168.4.1/");
         ESP_LOGW(TAG, "  (any address redirects there)");
         ESP_LOGW(TAG, "═══════════════════════════════════════");
+        if (pending_verify && http_err == ESP_OK && !app_config.provisioned) {
+            esp_err_t ok_err = esp_ota_mark_app_valid_cancel_rollback();
+            ESP_LOGI(TAG, "✅ OTA image confirmed in unprovisioned portal mode (%s)",
+                     esp_err_to_name(ok_err));
+        }
         return;   /* httpd + DNS tasks keep running; saving reboots the device */
     }
 
-#if CONFIG_STATUS_LED_ENABLED
     led_status_set(LED_STATE_WIFI_UP);   /* solid red: joined */
-#endif
 
     // Start HTTP server (config UI + status/logs)
     ESP_LOGI(TAG, "🌐 Starting HTTP server...");
-    http_server_start(&app_config);
+    esp_err_t http_err = http_server_start(&app_config);
+    if (pending_verify && http_err != ESP_OK) {
+        ESP_LOGE(TAG, "❌ OTA verification failed: HTTP server failed (%s) — rolling back",
+                 esp_err_to_name(http_err));
+        esp_ota_mark_app_invalid_rollback_and_reboot();
+    }
 
     // Initialize MQTT
     ESP_LOGI(TAG, "📡 Initializing MQTT...");
-    ESP_ERROR_CHECK(mqtt_init(app_config.mqtt_url, app_config.mqtt_user, app_config.mqtt_pass,
-                              app_config.device_slug, app_config.device_name));
-    ESP_LOGI(TAG, "DEBUG: MQTT init complete");
+    esp_err_t mqtt_err = mqtt_init(app_config.mqtt_url, app_config.mqtt_user, app_config.mqtt_pass,
+                                   app_config.device_slug, app_config.device_name);
+    if (mqtt_err != ESP_OK) {
+        ESP_LOGW(TAG, "⚠️ MQTT disabled (%s) — configure Broker URL in Web UI and reboot",
+                 esp_err_to_name(mqtt_err));
+    } else {
+        ESP_LOGI(TAG, "DEBUG: MQTT init complete");
+    }
 
     // Initialize USB Host
     ESP_LOGI(TAG, "DEBUG: About to init USB Host");
@@ -391,18 +425,33 @@ void app_main(void)
         xTaskCreate(usb_host_task, "usb_host", 4096, NULL, 5, NULL);
     } else {
         ESP_LOGW(TAG, "⚠️ USB Host init failed: %s, falling back to simulated data", esp_err_to_name(usb_err));
-        xTaskCreate(simulate_ups_data_task, "simulate_ups", 2048, NULL, 3, NULL);
+        xTaskCreate(simulate_ups_data_task, "simulate_ups", 4096, NULL, 3, NULL);
     }
 
-    ESP_LOGI(TAG, "DEBUG: USB setup complete, creating MQTT publish task");
-    // Create MQTT publish task
-    xTaskCreate(mqtt_publish_task, "mqtt_publish", 4096, NULL, 4, NULL);
+    if (mqtt_err == ESP_OK) {
+        ESP_LOGI(TAG, "DEBUG: USB setup complete, creating MQTT publish task");
+        // Create MQTT publish task
+        xTaskCreate(mqtt_publish_task, "mqtt_publish", 4096, NULL, 4, NULL);
+    }
 
     ESP_LOGI(TAG, "=== ✅ APC USB-MQTT Bridge Running ===");
     ESP_LOGI(TAG, "WiFi: Connected to %s", app_config.wifi_ssid);
-    ESP_LOGI(TAG, "MQTT Broker: %s", app_config.mqtt_url);
+    ESP_LOGI(TAG, "MQTT Broker: %s",
+             app_config.mqtt_url[0] ? app_config.mqtt_url : "(disabled - configure via Web UI)");
     ESP_LOGI(TAG, "🌐 Web UI: http://<device-ip>/  Status: http://<device-ip>/status");
 #ifdef DISABLE_USB_HOST
     ESP_LOGW(TAG, "🐛 DEBUG MODE: USB Host disabled, using simulated data only");
 #endif
+
+    if (pending_verify) {
+        ESP_LOGI(TAG, "⏳ Verifying new OTA image for 15s before confirming...");
+        vTaskDelay(pdMS_TO_TICKS(15000));
+        if (http_err == ESP_OK && wifi_is_connected()) {
+            esp_err_t ok_err = esp_ota_mark_app_valid_cancel_rollback();
+            ESP_LOGI(TAG, "✅ OTA image verified and confirmed (%s)", esp_err_to_name(ok_err));
+        } else {
+            ESP_LOGE(TAG, "❌ OTA verification failed after startup — rolling back");
+            esp_ota_mark_app_invalid_rollback_and_reboot();
+        }
+    }
 }

@@ -15,6 +15,11 @@ typedef struct {
     /* Optional identity overrides (blank = MAC-derived defaults) */
     char device_slug[32];   /* becomes device id "apc_ups_<slug>"; blank => MAC */
     char device_name[64];   /* HA device display name; blank => "APC UPS (MAC)" */
+    /* Runtime status LED config (persisted in NVS for single-build portability) */
+    bool   led_enabled;
+    int8_t led_gpio;
+    bool   led_ws2812;
+    bool   led_active_low;
     /* false = nothing was ever saved to NVS, so we boot straight into the
      * SoftAP config portal instead of trying the Kconfig-compiled SSID. */
     bool provisioned;

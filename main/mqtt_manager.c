@@ -44,9 +44,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 {
     (void)handler_args;
     (void)base;
-    
-    esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
-    
+    (void)event_data;
+
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "✅ MQTT connected to broker");
@@ -74,15 +73,20 @@ esp_err_t mqtt_init(const char *broker_url, const char *username, const char *pa
     // Generate unique device ID from slug override or MAC address
     generate_device_id();
 
+    if (broker_url == NULL || broker_url[0] == '\0') {
+        ESP_LOGW(TAG, "MQTT broker URL is empty; MQTT disabled until configured via Web UI");
+        return ESP_ERR_INVALID_ARG;
+    }
+
     esp_mqtt_client_config_t mqtt_cfg = {
         .broker.address.uri = broker_url,
-        .credentials.username = username,
-        .credentials.authentication.password = password,
+        .credentials.username = (username && username[0]) ? username : NULL,
+        .credentials.authentication.password = (password && password[0]) ? password : NULL,
     };
 
     mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
     if (mqtt_client == NULL) {
-        ESP_LOGE(TAG, "Failed to initialize MQTT client");
+        ESP_LOGE(TAG, "Failed to initialize MQTT client (check broker URL: %s)", broker_url);
         return ESP_FAIL;
     }
 
@@ -91,10 +95,13 @@ esp_err_t mqtt_init(const char *broker_url, const char *username, const char *pa
 
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start MQTT client: %s", esp_err_to_name(err));
+        esp_mqtt_client_destroy(mqtt_client);
+        mqtt_client = NULL;
         return err;
     }
 
-    ESP_LOGI(TAG, "MQTT client started, broker: %s, user: %s", broker_url, username);
+    ESP_LOGI(TAG, "MQTT client started, broker: %s, user: %s",
+             broker_url, (username && username[0]) ? username : "(none)");
     return ESP_OK;
 }
 
@@ -139,6 +146,36 @@ esp_err_t mqtt_publish_string(const char *sensor_name, const char *value)
     return ESP_OK;
 }
 
+static void json_escape(char *dst, const char *src, size_t dst_size)
+{
+    if (dst == NULL || dst_size == 0) return;
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+
+    size_t di = 0;
+    while (*src && di + 7 < dst_size) {
+        unsigned char c = (unsigned char)*src++;
+        switch (c) {
+            case '"':  dst[di++] = '\\'; dst[di++] = '"';  break;
+            case '\\': dst[di++] = '\\'; dst[di++] = '\\'; break;
+            default:
+                if (c < 0x20) {
+                    int w = snprintf(dst + di, dst_size - di, "\\u%04x", c);
+                    if (w > 0) {
+                        size_t rem = dst_size - di - 1;
+                        di += ((size_t)w < rem) ? (size_t)w : rem;
+                    }
+                } else {
+                    dst[di++] = (char)c;
+                }
+                break;
+        }
+    }
+    dst[di] = '\0';
+}
+
 esp_err_t mqtt_publish_discovery(const char *sensor_name, const char *friendly_name, const char *unit, const char *device_class)
 {
     if (!mqtt_connected || mqtt_client == NULL) {
@@ -161,10 +198,21 @@ esp_err_t mqtt_publish_discovery(const char *sensor_name, const char *friendly_n
                  device_mac[3], device_mac[4], device_mac[5]);
     }
 
-    const ups_metrics_t *ident = apc_hid_get_metrics();
+    ups_metrics_t ident;
+    apc_hid_get_metrics_snapshot(&ident);
 
-    // Build discovery payload with unique device ID
-    snprintf(payload, sizeof(payload),
+    char fname_esc[128], dev_esc[160], mfg_esc[96], model_esc[96];
+    json_escape(fname_esc, friendly_name, sizeof(fname_esc));
+    json_escape(dev_esc, dev_name, sizeof(dev_esc));
+    json_escape(mfg_esc,
+                (ident.ups_manufacturer[0] != '\0') ? ident.ups_manufacturer : "APC",
+                sizeof(mfg_esc));
+    json_escape(model_esc,
+                (ident.ups_model[0] != '\0') ? ident.ups_model : "Back-UPS XS 1000M",
+                sizeof(model_esc));
+
+    size_t pos = 0;
+    int w = snprintf(payload + pos, sizeof(payload) - pos,
         "{"
         "\"name\":\"%s\","
         "\"state_topic\":\"%s/%s/state\","
@@ -175,27 +223,42 @@ esp_err_t mqtt_publish_discovery(const char *sensor_name, const char *friendly_n
             "\"manufacturer\":\"%s\","
             "\"model\":\"%s\""
         "}",
-        friendly_name, mqtt_base_topic, sensor_name, device_id, sensor_name,
-        device_id, dev_name,
-        /* Real identity from the UPS string descriptors, falling back to the
-         * old hardcoded values until they have been fetched. */
-        (ident->ups_manufacturer[0] != '\0') ? ident->ups_manufacturer : "APC",
-        (ident->ups_model[0] != '\0') ? ident->ups_model : "Back-UPS XS 1000M"
+        fname_esc, mqtt_base_topic, sensor_name, device_id, sensor_name,
+        device_id, dev_esc, mfg_esc, model_esc
     );
+    if (w < 0 || pos + (size_t)w >= sizeof(payload)) {
+        ESP_LOGE(TAG, "Discovery payload overflow for %s", sensor_name);
+        return ESP_ERR_NO_MEM;
+    }
+    pos += (size_t)w;
 
-    if (unit != NULL && strlen(unit) > 0) {
-        char unit_field[64];
-        snprintf(unit_field, sizeof(unit_field), ",\"unit_of_measurement\":\"%s\"", unit);
-        strcat(payload, unit_field);
+    if (unit != NULL && unit[0] != '\0') {
+        char unit_esc[64];
+        json_escape(unit_esc, unit, sizeof(unit_esc));
+        w = snprintf(payload + pos, sizeof(payload) - pos, ",\"unit_of_measurement\":\"%s\"", unit_esc);
+        if (w < 0 || pos + (size_t)w >= sizeof(payload)) {
+            ESP_LOGE(TAG, "Discovery payload overflow for %s", sensor_name);
+            return ESP_ERR_NO_MEM;
+        }
+        pos += (size_t)w;
     }
 
-    if (device_class != NULL && strlen(device_class) > 0) {
-        char class_field[64];
-        snprintf(class_field, sizeof(class_field), ",\"device_class\":\"%s\"", device_class);
-        strcat(payload, class_field);
+    if (device_class != NULL && device_class[0] != '\0') {
+        char class_esc[64];
+        json_escape(class_esc, device_class, sizeof(class_esc));
+        w = snprintf(payload + pos, sizeof(payload) - pos, ",\"device_class\":\"%s\"", class_esc);
+        if (w < 0 || pos + (size_t)w >= sizeof(payload)) {
+            ESP_LOGE(TAG, "Discovery payload overflow for %s", sensor_name);
+            return ESP_ERR_NO_MEM;
+        }
+        pos += (size_t)w;
     }
 
-    strcat(payload, "}");
+    w = snprintf(payload + pos, sizeof(payload) - pos, "}");
+    if (w < 0 || pos + (size_t)w >= sizeof(payload)) {
+        ESP_LOGE(TAG, "Discovery payload overflow for %s", sensor_name);
+        return ESP_ERR_NO_MEM;
+    }
 
     int msg_id = esp_mqtt_client_publish(mqtt_client, topic, payload, 0, 1, 1);
 

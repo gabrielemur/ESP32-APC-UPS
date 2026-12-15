@@ -83,7 +83,7 @@ static void dns_hijack_task(void *arg)
         buf[10] = 0x00; buf[11] = 0x00;               /* additional = 0 */
 
         int pos = skip_qname(buf, len, 12);
-        if (pos < 0) continue;
+        if (pos < 0 || pos + 4 > len) continue;
         pos += 4;                                     /* past QTYPE + QCLASS */
         if (pos + 16 > (int)sizeof(buf)) continue;
 
@@ -126,9 +126,8 @@ void dns_hijack_stop(void)
 {
     if (!s_running) return;
     s_running = false;
-    if (s_sock >= 0) {
-        shutdown(s_sock, 0);   /* unblock recvfrom so the task can exit */
-        close(s_sock);
-        s_sock = -1;
+    int fd = s_sock;
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);   /* unblock recvfrom so the task closes it */
     }
 }

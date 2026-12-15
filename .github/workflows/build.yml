@@ -96,7 +96,7 @@ jobs:
             fi
             echo "$1 status LED: GPIO$got"
           }
-          check build      21
+          check build      48
           check build-n8r8 48
 
       # Two shapes per board profile: the app image for an OTA update from the

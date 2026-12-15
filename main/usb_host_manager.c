@@ -70,6 +70,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "usb/usb_host.h"
+#include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "usb_host";
@@ -100,14 +101,16 @@ static const char *TAG = "usb_host";
 //══════════════════════════════════════════════════════════════════════════════
 // These variables track the current state of the USB connection
 static bool ups_connected = false;           // Is UPS physically connected?
-static SemaphoreHandle_t usb_mutex = NULL;   // Mutex for USB library access
+static bool interface_claimed = false;       // Has HID_INTERFACE been claimed?
 static usb_host_client_handle_t usb_client = NULL;  // Our USB client handle
 static usb_device_handle_t ups_device = NULL;       // Handle to the UPS device
+static usb_device_handle_t pending_close_device = NULL; // Device to release/close outside callback
 
 // Set when a UPS is claimed; the USB task then fetches the HID report descriptor.
 // The fetch cannot run inside the client event callback: waiting on a control
 // transfer pumps usb_host_client_handle_events(), which we are already inside.
 static bool need_report_descriptor = false;
+static bool need_initial_poll = false;
 
 //══════════════════════════════════════════════════════════════════════════════
 // GENERIC HID POWER DEVICE CLASS DECODE (shadow of apc_hid_parser)
@@ -192,6 +195,13 @@ static void usb_host_client_event_cb(const usb_host_client_event_msg_t *event_ms
 
             ESP_LOGI(TAG, "DEBUG: Device VID:PID = %04X:%04X", dev_desc->idVendor, dev_desc->idProduct);
 
+            if (ups_device != NULL) {
+                ESP_LOGW(TAG, "⚠️ UPS device already attached, ignoring %04X:%04X (addr=%d)",
+                         dev_desc->idVendor, dev_desc->idProduct, event_msg->new_dev.address);
+                usb_host_device_close(usb_client, dev_hdl);
+                break;
+            }
+
             // Remember what is attached even if it turns out not to be a UPS,
             // so /hid can identify unknown hardware.
             attached_vid = dev_desc->idVendor;
@@ -205,17 +215,19 @@ static void usb_host_client_event_cb(const usb_host_client_event_msg_t *event_ms
                 ESP_LOGI(TAG, "🔌 HID device found, VID:PID = %04X:%04X (checking for Power Device page)",
                          dev_desc->idVendor, dev_desc->idProduct);
 
-                ups_device = dev_hdl;
-                ups_connected = true;
-
-                // Claim HID interface FIRST (before inspecting)
-                err = usb_host_interface_claim(usb_client, ups_device, HID_INTERFACE, 0);
+                // Claim HID interface FIRST before marking device connected
+                err = usb_host_interface_claim(usb_client, dev_hdl, HID_INTERFACE, 0);
                 if (err != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to claim interface: %s", esp_err_to_name(err));
-                } else {
-                    ESP_LOGI(TAG, "✅ HID interface claimed successfully");
-                    need_report_descriptor = true;
+                    usb_host_device_close(usb_client, dev_hdl);
+                    break;
                 }
+
+                ESP_LOGI(TAG, "✅ HID interface claimed successfully");
+                ups_device = dev_hdl;
+                interface_claimed = true;
+                ups_connected = true;
+                need_report_descriptor = true;
 
                 // Get configuration descriptor to inspect endpoints (after claiming)
                 const usb_config_desc_t *config_desc;
@@ -253,9 +265,12 @@ static void usb_host_client_event_cb(const usb_host_client_event_msg_t *event_ms
         case USB_HOST_CLIENT_EVENT_DEV_GONE:
             ESP_LOGW(TAG, "🚫 USB device removed");
             if (event_msg->dev_gone.dev_hdl == ups_device) {
+                pending_close_device = ups_device;
                 ups_connected = false;
                 ups_device = NULL;
                 need_report_descriptor = false;
+                need_initial_poll = false;
+                apc_hid_invalidate_metrics();
 
                 /* Drop the parsed descriptor with the device. Keeping it would
                  * let a different UPS be decoded with the previous one's field
@@ -286,13 +301,6 @@ static void usb_host_client_event_cb(const usb_host_client_event_msg_t *event_ms
 // THREAD SYNCHRONIZATION FOR USB TRANSFERS
 //══════════════════════════════════════════════════════════════════════════════
 
-// transfer_done: Binary semaphore to signal when a USB transfer callback fires
-// - We submit a transfer (returns immediately)
-// - We wait on this semaphore
-// - When data arrives, callback fires and gives this semaphore
-// - We wake up and process the data
-static SemaphoreHandle_t transfer_done;
-
 // transfer_mutex: Prevents simultaneous interrupt + control transfers
 // WHY NEEDED: The USB hardware can only handle one transfer at a time per endpoint
 // - Interrupt transfers use endpoint 0x81
@@ -300,386 +308,208 @@ static SemaphoreHandle_t transfer_done;
 // - But they share internal USB resources, so we serialize them
 static SemaphoreHandle_t transfer_mutex;
 
+// Per-transfer completion state passed via transfer->context.
+// Using per-transfer state avoids stale signals from timed-out transfers and
+// lets an abandoned transfer free itself safely if its late callback arrives.
+typedef struct {
+    bool completed;
+    bool abandoned;
+} usb_xfer_ctx_t;
+
 //══════════════════════════════════════════════════════════════════════════════
 // USB TRANSFER COMPLETION CALLBACK
 //══════════════════════════════════════════════════════════════════════════════
-// This function is called by the USB driver when a transfer completes
-// CRITICAL: This runs in interrupt context, so keep it FAST and minimal
-// - Just signal the semaphore
-// - Don't do heavy processing here
-// - Let the main task wake up and handle the data
+// Called by ESP-IDF from task context inside usb_host_client_handle_events().
 static void transfer_callback(usb_transfer_t *transfer)
 {
-    // Signal that transfer is complete by "giving" the semaphore
-    // The waiting task will wake up when it tries to "take" this semaphore
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    xSemaphoreGiveFromISR(transfer_done, &xHigherPriorityTaskWoken);
-    if (xHigherPriorityTaskWoken) {
-        portYIELD_FROM_ISR();
+    usb_xfer_ctx_t *ctx = (usb_xfer_ctx_t *)transfer->context;
+    if (ctx == NULL) {
+        return;
     }
+    if (ctx->abandoned) {
+        free(ctx);
+        usb_host_transfer_free(transfer);
+        return;
+    }
+    ctx->completed = true;
 }
 
-//══════════════════════════════════════════════════════════════════════════════
-// GET_REPORT: REQUEST FEATURE REPORTS FROM THE UPS
-//══════════════════════════════════════════════════════════════════════════════
-// This function actively ASKS the UPS for specific data using HID GET_REPORT
-//
-// USB HID GET_REPORT Protocol:
-// ────────────────────────────────────────────────────────────────────────────
-// 1. We send a control transfer with:
-//    - bmRequestType: 0xA1 (Device-to-Host, Class request, Interface recipient)
-//    - bRequest: 0x01 (GET_REPORT - standard HID request)
-//    - wValue: (ReportType << 8) | ReportID
-//      * ReportType = 3 (Feature Report) - polled data like voltage, load
-//      * ReportID = specific report we want (0x09=battery voltage, 0x31=input voltage, etc.)
-//    - wIndex: 0 (HID interface number)
-//    - wLength: How many bytes we expect back
-//
-// 2. UPS responds with the requested report data
-//
-// 3. Our callback fires when data arrives
-//
-// THE CRITICAL FIX - WHY TWO EVENT HANDLERS:
-// ────────────────────────────────────────────────────────────────────────────
-// In the wait loop, we MUST call BOTH:
-// - usb_host_lib_handle_events()    → Processes control transfer at hardware level
-// - usb_host_client_handle_events() → Fires our callback when data arrives
-//
-// If we only call client events (like we did initially), control transfers
-// never complete because the library-level processing doesn't happen!
-//
-// This took HOURS to debug because:
-// - Interrupt transfers only need client events
-// - Control transfers need BOTH lib and client events
-// - The documentation doesn't clearly explain this difference
-//
-static esp_err_t get_hid_report(uint8_t report_id, uint8_t *buffer, size_t buffer_size, size_t *actual_length)
+static esp_err_t usb_control_transfer_sync(uint8_t bmRequestType, uint8_t bRequest,
+                                           uint16_t wValue, uint16_t wIndex,
+                                           uint8_t *rx_buf, size_t rx_buf_size,
+                                           size_t *actual_rx_len,
+                                           usb_transfer_status_t *out_status)
 {
-    if (ups_device == NULL) {
+    if (out_status) {
+        *out_status = USB_TRANSFER_STATUS_ERROR;
+    }
+    if (actual_rx_len) {
+        *actual_rx_len = 0;
+    }
+    if (rx_buf == NULL || rx_buf_size == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!ups_connected || ups_device == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    // Acquire mutex: Only one USB transfer at a time
-    // This prevents interrupt and control transfers from interfering
     if (xSemaphoreTake(transfer_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
-        ESP_LOGW(TAG, "Failed to acquire transfer mutex for GET_REPORT");
+        ESP_LOGW(TAG, "Failed to acquire transfer mutex for control transfer");
         return ESP_ERR_TIMEOUT;
     }
 
-    // Prepare USB transfer for control request
-    usb_transfer_t *transfer;
-    esp_err_t err = usb_host_transfer_alloc(buffer_size + 8, 0, &transfer);  // +8 for setup packet
+    if (!ups_connected || ups_device == NULL) {
+        xSemaphoreGive(transfer_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    usb_xfer_ctx_t *ctx = calloc(1, sizeof(*ctx));
+    if (ctx == NULL) {
+        xSemaphoreGive(transfer_mutex);
+        return ESP_ERR_NO_MEM;
+    }
+
+    const size_t setup_size = sizeof(usb_setup_packet_t);
+    usb_transfer_t *transfer = NULL;
+    esp_err_t err = usb_host_transfer_alloc(rx_buf_size + setup_size, 0, &transfer);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to allocate control transfer: %s", esp_err_to_name(err));
+        free(ctx);
         xSemaphoreGive(transfer_mutex);
         return err;
     }
 
-    // Setup control GET_REPORT request
-    // Request Type: 0xA1 = Device-to-Host, Class, Interface
-    // Request: 0x01 = GET_REPORT
-    // Value: (ReportType << 8) | ReportID, where ReportType=3 for Feature Report
-    // Index: Interface number (0)
-    // Length: Expected report size
-    // NOTE: Changed from Input Reports (type 1) to Feature Reports (type 3)
-    // because voltage/load/frequency are synchronous polled values, not async events
     transfer->device_handle = ups_device;
-    transfer->bEndpointAddress = 0x00;  // Control endpoint
+    transfer->bEndpointAddress = 0x00;
     transfer->callback = transfer_callback;
-    transfer->context = NULL;
-    transfer->num_bytes = buffer_size + 8;
+    transfer->context = ctx;
+    transfer->num_bytes = rx_buf_size + setup_size;
     transfer->timeout_ms = 1000;
 
-    // Fill setup packet
     usb_setup_packet_t *setup = (usb_setup_packet_t *)transfer->data_buffer;
-    setup->bmRequestType = 0xA1;  // Device-to-Host, Class, Interface
-    setup->bRequest = 0x01;        // GET_REPORT
-    setup->wValue = (3 << 8) | report_id;  // Feature Report (type 3), Report ID
-    setup->wIndex = HID_INTERFACE;
-    setup->wLength = buffer_size;
+    setup->bmRequestType = bmRequestType;
+    setup->bRequest = bRequest;
+    setup->wValue = wValue;
+    setup->wIndex = wIndex;
+    setup->wLength = rx_buf_size;
 
-    // Create semaphore if not already created
-    if (transfer_done == NULL) {
-        transfer_done = xSemaphoreCreateBinary();
-        if (transfer_done == NULL) {
-            ESP_LOGE(TAG, "Failed to create transfer semaphore");
-            usb_host_transfer_free(transfer);
-            xSemaphoreGive(transfer_mutex);
-            return ESP_ERR_NO_MEM;
-        }
-    }
-
-    // Submit transfer
     err = usb_host_transfer_submit_control(usb_client, transfer);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to submit GET_REPORT for 0x%02X: %s", report_id, esp_err_to_name(err));
+        ESP_LOGE(TAG, "Failed to submit control transfer (req=0x%02X, val=0x%04X): %s",
+                 bRequest, wValue, esp_err_to_name(err));
         usb_host_transfer_free(transfer);
+        free(ctx);
         xSemaphoreGive(transfer_mutex);
         return err;
     }
 
-    ESP_LOGD(TAG, "🔍 Requesting report ID 0x%02X...", report_id);
-
-    // Wait for transfer completion
-    // CRITICAL: Must process BOTH lib and client events for control transfers
-    const int max_wait_ms = 2000;
-    const int poll_interval_ms = 10;
-    int waited_ms = 0;
-    bool transfer_complete = false;
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // THE CRITICAL WAIT LOOP - This is what makes control transfers work!
-    // ═══════════════════════════════════════════════════════════════════════
-    while (waited_ms < max_wait_ms && !transfer_complete) {
-        // STEP 1: Process library-level events (hardware USB processing)
-        // This is ESSENTIAL for control transfers to actually execute
-        uint32_t event_flags;
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t deadline = pdMS_TO_TICKS(2000);
+    while (!ctx->completed && (xTaskGetTickCount() - start) < deadline) {
+        uint32_t event_flags = 0;
         usb_host_lib_handle_events(pdMS_TO_TICKS(5), &event_flags);
-
-        // STEP 2: Process client-level events (fires our callback)
-        // This checks if our transfer_callback has been called
         usb_host_client_handle_events(usb_client, pdMS_TO_TICKS(5));
-
-        // STEP 3: Check if callback fired (semaphore was given)
-        // Non-blocking check (timeout=0) so we keep looping
-        if (xSemaphoreTake(transfer_done, 0) == pdTRUE) {
-            transfer_complete = true;
-            break;
-        }
-        waited_ms += poll_interval_ms;
     }
-    // ═══════════════════════════════════════════════════════════════════════
 
-    if (transfer_complete) {
+    if (ctx->completed) {
+        if (out_status) {
+            *out_status = transfer->status;
+        }
         if (transfer->status == USB_TRANSFER_STATUS_COMPLETED) {
-            // Data starts after 8-byte setup packet
-            *actual_length = transfer->actual_num_bytes - 8;
-            if (*actual_length > 0 && *actual_length <= buffer_size) {
-                memcpy(buffer, transfer->data_buffer + 8, *actual_length);
-                ESP_LOGD(TAG, "✅ GET_REPORT 0x%02X: %d bytes", report_id, *actual_length);
-                err = ESP_OK;
+            if (transfer->actual_num_bytes >= (int)setup_size) {
+                size_t data_len = (size_t)transfer->actual_num_bytes - setup_size;
+                if (data_len > 0 && data_len <= rx_buf_size) {
+                    memcpy(rx_buf, transfer->data_buffer + setup_size, data_len);
+                    if (actual_rx_len) {
+                        *actual_rx_len = data_len;
+                    }
+                    err = ESP_OK;
+                } else {
+                    err = ESP_ERR_INVALID_SIZE;
+                }
             } else {
                 err = ESP_ERR_INVALID_SIZE;
             }
         } else if (transfer->status == USB_TRANSFER_STATUS_STALL) {
-            ESP_LOGD(TAG, "⚠️  Report 0x%02X not available (STALL)", report_id);
             err = ESP_ERR_NOT_SUPPORTED;
         } else {
-            ESP_LOGD(TAG, "⚠️  GET_REPORT 0x%02X failed, status=%d", report_id, transfer->status);
             err = ESP_FAIL;
         }
         usb_host_transfer_free(transfer);
+        free(ctx);
     } else {
-        ESP_LOGW(TAG, "⚠️  GET_REPORT 0x%02X timeout after %dms, aborting", report_id, max_wait_ms);
-        ESP_LOGW(TAG, "   Transfer status: %d (0=no_device, 1=completed, 2=error, 3=timed_out, 4=cancelled, 5=stall, 6=overflow, 7=skipped)",
-                 transfer->status);
-
-        // Cancel and free the transfer
-        // Don't wait forever - the UPS doesn't support this report ID
-        usb_host_transfer_free(transfer);
-        err = ESP_ERR_NOT_SUPPORTED;
+        ESP_LOGW(TAG, "⚠️ Control transfer timeout (req=0x%02X, val=0x%04X), deferring free to callback",
+                 bRequest, wValue);
+        ctx->abandoned = true;
+        err = ESP_ERR_TIMEOUT;
     }
 
-    // Release mutex
     xSemaphoreGive(transfer_mutex);
     return err;
 }
 
-//══════════════════════════════════════════════════════════════════════════════
-// GET_DESCRIPTOR(Report): FETCH THE HID REPORT DESCRIPTOR
-//══════════════════════════════════════════════════════════════════════════════
-// The report descriptor is the device's own description of every report: which
-// usages it carries, in what order, and at which bit offset. Everything the
-// parser currently hardcodes is spelled out in here. Standard request:
-//   bmRequestType 0x81 (Device-to-Host, Standard, Interface)
-//   bRequest      0x06 (GET_DESCRIPTOR)
-//   wValue        0x2200 (type 0x22 = Report, index 0)
-//   wIndex        interface number
+static esp_err_t get_hid_report(uint8_t report_id, uint8_t *buffer, size_t buffer_size, size_t *actual_length)
+{
+    usb_transfer_status_t status = USB_TRANSFER_STATUS_ERROR;
+    ESP_LOGD(TAG, "🔍 Requesting report ID 0x%02X...", report_id);
+
+    esp_err_t err = usb_control_transfer_sync(0xA1, 0x01, (3 << 8) | report_id, HID_INTERFACE,
+                                              buffer, buffer_size, actual_length, &status);
+    if (err == ESP_OK) {
+        ESP_LOGD(TAG, "✅ GET_REPORT 0x%02X: %d bytes", report_id, (int)*actual_length);
+    } else if (err == ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGD(TAG, "⚠️  Report 0x%02X not available (STALL)", report_id);
+    } else if (err == ESP_ERR_TIMEOUT) {
+        ESP_LOGW(TAG, "⚠️  GET_REPORT 0x%02X timeout", report_id);
+    } else {
+        ESP_LOGD(TAG, "⚠️  GET_REPORT 0x%02X failed (%s, status=%d)",
+                 report_id, esp_err_to_name(err), status);
+    }
+    return err;
+}
+
 static esp_err_t get_hid_report_descriptor(uint8_t *buffer, size_t buffer_size, size_t *actual_length)
 {
-    if (ups_device == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    if (xSemaphoreTake(transfer_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
-        ESP_LOGW(TAG, "Failed to acquire transfer mutex for GET_DESCRIPTOR");
-        return ESP_ERR_TIMEOUT;
-    }
-
-    usb_transfer_t *transfer;
-    esp_err_t err = usb_host_transfer_alloc(buffer_size + 8, 0, &transfer);
+    usb_transfer_status_t status = USB_TRANSFER_STATUS_ERROR;
+    esp_err_t err = usb_control_transfer_sync(0x81, 0x06, (0x22 << 8) | 0, HID_INTERFACE,
+                                              buffer, buffer_size, actual_length, &status);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to allocate descriptor transfer: %s", esp_err_to_name(err));
-        xSemaphoreGive(transfer_mutex);
-        return err;
+        ESP_LOGW(TAG, "GET_DESCRIPTOR(Report) failed (%s, status=%d)",
+                 esp_err_to_name(err), status);
     }
-
-    transfer->device_handle = ups_device;
-    transfer->bEndpointAddress = 0x00;
-    transfer->callback = transfer_callback;
-    transfer->context = NULL;
-    transfer->num_bytes = buffer_size + 8;
-    transfer->timeout_ms = 1000;
-
-    usb_setup_packet_t *setup = (usb_setup_packet_t *)transfer->data_buffer;
-    setup->bmRequestType = 0x81;      // Device-to-Host, Standard, Interface
-    setup->bRequest = 0x06;           // GET_DESCRIPTOR
-    setup->wValue = (0x22 << 8) | 0;  // Report descriptor, index 0
-    setup->wIndex = HID_INTERFACE;
-    setup->wLength = buffer_size;
-
-    if (transfer_done == NULL) {
-        transfer_done = xSemaphoreCreateBinary();
-        if (transfer_done == NULL) {
-            usb_host_transfer_free(transfer);
-            xSemaphoreGive(transfer_mutex);
-            return ESP_ERR_NO_MEM;
-        }
-    }
-
-    err = usb_host_transfer_submit_control(usb_client, transfer);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to submit GET_DESCRIPTOR: %s", esp_err_to_name(err));
-        usb_host_transfer_free(transfer);
-        xSemaphoreGive(transfer_mutex);
-        return err;
-    }
-
-    // Same pump-both-event-loops wait as GET_REPORT
-    const int max_wait_ms = 2000;
-    const int poll_interval_ms = 10;
-    int waited_ms = 0;
-    bool transfer_complete = false;
-
-    while (waited_ms < max_wait_ms && !transfer_complete) {
-        uint32_t event_flags;
-        usb_host_lib_handle_events(pdMS_TO_TICKS(5), &event_flags);
-        usb_host_client_handle_events(usb_client, pdMS_TO_TICKS(5));
-        if (xSemaphoreTake(transfer_done, 0) == pdTRUE) {
-            transfer_complete = true;
-            break;
-        }
-        waited_ms += poll_interval_ms;
-    }
-
-    if (transfer_complete && transfer->status == USB_TRANSFER_STATUS_COMPLETED) {
-        size_t n = transfer->actual_num_bytes - 8;
-        if (n > 0 && n <= buffer_size) {
-            memcpy(buffer, transfer->data_buffer + 8, n);
-            *actual_length = n;
-            err = ESP_OK;
-        } else {
-            err = ESP_ERR_INVALID_SIZE;
-        }
-    } else {
-        ESP_LOGW(TAG, "GET_DESCRIPTOR(Report) failed, status=%d, complete=%d",
-                 transfer->status, transfer_complete);
-        err = ESP_FAIL;
-    }
-
-    usb_host_transfer_free(transfer);
-    xSemaphoreGive(transfer_mutex);
     return err;
 }
 
-//══════════════════════════════════════════════════════════════════════════════
-// GET_DESCRIPTOR(String): THE UPS's OWN IDENTITY TEXT
-//══════════════════════════════════════════════════════════════════════════════
-// The HID report descriptor never carries manufacturer/model/serial text — it
-// only carries String Indices (report 0x01 -> idx 2 iProduct, 0x02 -> idx 3
-// iSerialNumber, 0x03 -> idx 4 iDeviceChemistry, 0x0A -> idx 1 iManufacturer,
-// 0x7E -> idx 7 APC_UPS_FirmwareRevision). The text lives in string descriptors,
-// which are a separate standard request:
-//   bmRequestType 0x80 (Device-to-Host, Standard, Device)
-//   bRequest      0x06 (GET_DESCRIPTOR)
-//   wValue        0x03NN (type 3 = String, index NN)
-//   wIndex        0x0409 (US English)
-// Strings are UTF-16LE; we fold to ASCII, which is all APC uses here.
 static esp_err_t get_string_descriptor(uint8_t index, char *out, size_t out_size)
 {
+    if (out == NULL || out_size == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
     if (ups_device == NULL || index == 0) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (xSemaphoreTake(transfer_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
-
-    const size_t kBufSize = 128;
-    usb_transfer_t *transfer;
-    esp_err_t err = usb_host_transfer_alloc(kBufSize + 8, 0, &transfer);
+    uint8_t raw[128] = {0};
+    size_t raw_len = 0;
+    esp_err_t err = usb_control_transfer_sync(0x80, 0x06, (0x03 << 8) | index, 0x0409,
+                                              raw, sizeof(raw), &raw_len, NULL);
     if (err != ESP_OK) {
-        xSemaphoreGive(transfer_mutex);
         return err;
     }
 
-    transfer->device_handle = ups_device;
-    transfer->bEndpointAddress = 0x00;
-    transfer->callback = transfer_callback;
-    transfer->context = NULL;
-    transfer->num_bytes = kBufSize + 8;
-    transfer->timeout_ms = 1000;
-
-    usb_setup_packet_t *setup = (usb_setup_packet_t *)transfer->data_buffer;
-    setup->bmRequestType = 0x80;
-    setup->bRequest = 0x06;
-    setup->wValue = (0x03 << 8) | index;
-    setup->wIndex = 0x0409;
-    setup->wLength = kBufSize;
-
-    if (transfer_done == NULL) {
-        transfer_done = xSemaphoreCreateBinary();
-        if (transfer_done == NULL) {
-            usb_host_transfer_free(transfer);
-            xSemaphoreGive(transfer_mutex);
-            return ESP_ERR_NO_MEM;
+    // raw[0] = total length, raw[1] = 0x03, then UTF-16LE payload
+    if (raw_len >= 4 && raw[1] == 0x03) {
+        size_t avail = (raw[0] < raw_len) ? (size_t)raw[0] : raw_len;
+        size_t chars = (avail > 2) ? (avail - 2) / 2 : 0;
+        size_t o = 0;
+        for (size_t c = 0; c < chars && o < out_size - 1; c++) {
+            uint16_t wc = raw[2 + c * 2] | (raw[3 + c * 2] << 8);
+            out[o++] = (wc >= 0x20 && wc < 0x7F) ? (char)wc : '?';
         }
+        out[o] = '\0';
+        return ESP_OK;
     }
-
-    err = usb_host_transfer_submit_control(usb_client, transfer);
-    if (err != ESP_OK) {
-        usb_host_transfer_free(transfer);
-        xSemaphoreGive(transfer_mutex);
-        return err;
-    }
-
-    const int max_wait_ms = 2000;
-    int waited_ms = 0;
-    bool done = false;
-    while (waited_ms < max_wait_ms && !done) {
-        uint32_t event_flags;
-        usb_host_lib_handle_events(pdMS_TO_TICKS(5), &event_flags);
-        usb_host_client_handle_events(usb_client, pdMS_TO_TICKS(5));
-        if (xSemaphoreTake(transfer_done, 0) == pdTRUE) {
-            done = true;
-            break;
-        }
-        waited_ms += 10;
-    }
-
-    if (done && transfer->status == USB_TRANSFER_STATUS_COMPLETED) {
-        const uint8_t *d = transfer->data_buffer + 8;
-        int n = transfer->actual_num_bytes - 8;
-        // d[0] = total length, d[1] = 0x03, then UTF-16LE payload
-        if (n >= 4 && d[1] == 0x03) {
-            int chars = (d[0] - 2) / 2;
-            int o = 0;
-            for (int c = 0; c < chars && o < (int)out_size - 1; c++) {
-                uint16_t wc = d[2 + c * 2] | (d[3 + c * 2] << 8);
-                out[o++] = (wc >= 0x20 && wc < 0x7F) ? (char)wc : '?';
-            }
-            out[o] = '\0';
-            err = ESP_OK;
-        } else {
-            err = ESP_ERR_INVALID_SIZE;
-        }
-    } else {
-        err = ESP_FAIL;
-    }
-
-    usb_host_transfer_free(transfer);
-    xSemaphoreGive(transfer_mutex);
-    return err;
+    return ESP_ERR_INVALID_SIZE;
 }
 
 // Fetch every string index the report descriptor references.
@@ -714,86 +544,78 @@ static void fetch_identity_strings(void)
 // Read HID report from interrupt endpoint
 static esp_err_t read_hid_report(uint8_t *buffer, size_t buffer_size, size_t *actual_length)
 {
-    if (ups_device == NULL) {
+    if (buffer == NULL || buffer_size == 0 || actual_length == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!ups_connected || ups_device == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    // Acquire mutex to prevent concurrent transfers
     if (xSemaphoreTake(transfer_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
         ESP_LOGW(TAG, "Failed to acquire transfer mutex for interrupt read");
         return ESP_ERR_TIMEOUT;
     }
 
-    // Create semaphore if not already created
-    if (transfer_done == NULL) {
-        transfer_done = xSemaphoreCreateBinary();
-        if (transfer_done == NULL) {
-            ESP_LOGE(TAG, "Failed to create transfer semaphore");
-            xSemaphoreGive(transfer_mutex);
-            return ESP_ERR_NO_MEM;
-        }
+    usb_device_handle_t dev_hdl = ups_device;
+    if (!ups_connected || dev_hdl == NULL) {
+        xSemaphoreGive(transfer_mutex);
+        return ESP_ERR_INVALID_STATE;
     }
 
-    // Prepare USB transfer
-    usb_transfer_t *transfer;
+    usb_xfer_ctx_t *ctx = calloc(1, sizeof(*ctx));
+    if (ctx == NULL) {
+        xSemaphoreGive(transfer_mutex);
+        return ESP_ERR_NO_MEM;
+    }
+
+    usb_transfer_t *transfer = NULL;
     esp_err_t err = usb_host_transfer_alloc(buffer_size, 0, &transfer);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to allocate transfer: %s", esp_err_to_name(err));
+        free(ctx);
         xSemaphoreGive(transfer_mutex);
         return err;
     }
 
-    // Setup interrupt IN transfer
-    transfer->device_handle = ups_device;
+    transfer->device_handle = dev_hdl;
     transfer->bEndpointAddress = HID_INTERRUPT_IN_EP;
     transfer->callback = transfer_callback;
-    transfer->context = NULL;
+    transfer->context = ctx;
     transfer->num_bytes = buffer_size;
     transfer->timeout_ms = 1000;
 
-    // Submit transfer
     err = usb_host_transfer_submit(transfer);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to submit transfer: %s", esp_err_to_name(err));
         usb_host_transfer_free(transfer);
+        free(ctx);
         xSemaphoreGive(transfer_mutex);
         return err;
     }
 
-    // Wait for transfer to complete while processing USB events
-    // The callback can ONLY fire when usb_host_client_handle_events() is called
-    // So we must poll events while waiting, not just block on semaphore
     ESP_LOGD(TAG, "⏳ Waiting for transfer completion (endpoint 0x%02X)...", HID_INTERRUPT_IN_EP);
 
-    // Poll for up to 2000ms (transfer timeout is 1000ms + extra margin for slow callbacks)
-    const int max_wait_ms = 2000;
-    const int poll_interval_ms = 10;
-    int waited_ms = 0;
-    bool transfer_complete = false;
-
-    while (waited_ms < max_wait_ms && !transfer_complete) {
-        // Process USB client events - this is where callbacks fire!
-        usb_host_client_handle_events(usb_client, pdMS_TO_TICKS(poll_interval_ms));
-
-        // Check if semaphore was signaled (non-blocking check)
-        if (xSemaphoreTake(transfer_done, 0) == pdTRUE) {
-            transfer_complete = true;
-            break;
-        }
-
-        waited_ms += poll_interval_ms;
+    // Pump both lib and client events so disconnect events and completion callbacks both arrive.
+    const TickType_t start = xTaskGetTickCount();
+    const TickType_t deadline = pdMS_TO_TICKS(1000);
+    while (!ctx->completed && (xTaskGetTickCount() - start) < deadline) {
+        uint32_t event_flags = 0;
+        usb_host_lib_handle_events(pdMS_TO_TICKS(5), &event_flags);
+        usb_host_client_handle_events(usb_client, pdMS_TO_TICKS(5));
     }
 
-    if (transfer_complete) {
-        ESP_LOGD(TAG, "🔔 Transfer callback fired, status=%d (after %dms)", transfer->status, waited_ms);
+    if (ctx->completed) {
+        ESP_LOGD(TAG, "🔔 Transfer callback fired, status=%d", transfer->status);
 
-        // Copy data and get actual length
         if (transfer->status == USB_TRANSFER_STATUS_COMPLETED) {
-            *actual_length = transfer->actual_num_bytes;
-            memcpy(buffer, transfer->data_buffer, transfer->actual_num_bytes);
-
-            if (*actual_length > 0) {
-                ESP_LOGI(TAG, "✅ HID report received: %d bytes", *actual_length);
+            size_t n = (transfer->actual_num_bytes > 0) ? (size_t)transfer->actual_num_bytes : 0;
+            if (n > buffer_size) {
+                n = buffer_size;
+            }
+            *actual_length = n;
+            if (n > 0) {
+                memcpy(buffer, transfer->data_buffer, n);
+                ESP_LOGI(TAG, "✅ HID report received: %d bytes", (int)*actual_length);
                 ESP_LOG_BUFFER_HEX_LEVEL(TAG, buffer, (*actual_length < 16) ? *actual_length : 16, ESP_LOG_INFO);
             }
             err = ESP_OK;
@@ -806,36 +628,43 @@ static esp_err_t read_hid_report(uint8_t *buffer, size_t buffer_size, size_t *ac
         } else if (transfer->status == USB_TRANSFER_STATUS_ERROR) {
             ESP_LOGW(TAG, "❌ Transfer error");
             err = ESP_FAIL;
-        } else if (transfer->status == USB_TRANSFER_STATUS_NO_DEVICE) {
-            ESP_LOGW(TAG, "❌ Device disconnected");
-            err = ESP_FAIL;
+        } else if (transfer->status == USB_TRANSFER_STATUS_NO_DEVICE ||
+                   transfer->status == USB_TRANSFER_STATUS_CANCELED) {
+            ESP_LOGW(TAG, "❌ Device disconnected or transfer canceled");
+            err = ESP_ERR_TIMEOUT;
         } else {
             ESP_LOGW(TAG, "❌ Transfer failed with unknown status: %d", transfer->status);
             err = ESP_FAIL;
         }
 
-        // CRITICAL: Only free after callback has fired
         usb_host_transfer_free(transfer);
+        free(ctx);
     } else {
-        // Timeout waiting for callback - this should be very rare
-        // Continue waiting until callback fires to avoid memory corruption
-        ESP_LOGW(TAG, "⚠️  App-level timeout (%dms), continuing to wait for USB callback...", max_wait_ms);
+        // Cancel the in-flight interrupt URB on EP 0x81 cleanly before freeing.
+        if (ups_connected && ups_device == dev_hdl) {
+            usb_host_endpoint_halt(dev_hdl, HID_INTERRUPT_IN_EP);
+            usb_host_endpoint_flush(dev_hdl, HID_INTERRUPT_IN_EP);
+            usb_host_endpoint_clear(dev_hdl, HID_INTERRUPT_IN_EP);
+        }
 
-        // Keep processing events until callback fires (with no time limit)
-        while (!transfer_complete) {
-            usb_host_client_handle_events(usb_client, pdMS_TO_TICKS(poll_interval_ms));
-            if (xSemaphoreTake(transfer_done, 0) == pdTRUE) {
-                transfer_complete = true;
-                ESP_LOGW(TAG, "✅ Late callback received, freeing transfer");
-                usb_host_transfer_free(transfer);
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(poll_interval_ms));
+        const TickType_t drain_start = xTaskGetTickCount();
+        const TickType_t drain_limit = pdMS_TO_TICKS(500);
+        while (!ctx->completed && (xTaskGetTickCount() - drain_start) < drain_limit) {
+            uint32_t event_flags = 0;
+            usb_host_lib_handle_events(pdMS_TO_TICKS(5), &event_flags);
+            usb_host_client_handle_events(usb_client, pdMS_TO_TICKS(5));
+        }
+
+        if (ctx->completed) {
+            usb_host_transfer_free(transfer);
+            free(ctx);
+        } else {
+            ESP_LOGW(TAG, "⚠️  Interrupt transfer cancel still pending, deferring free to callback");
+            ctx->abandoned = true;
         }
         err = ESP_ERR_TIMEOUT;
     }
 
-    // Release mutex
     xSemaphoreGive(transfer_mutex);
     return err;
 }
@@ -845,14 +674,6 @@ esp_err_t usb_host_init(void)
     ESP_LOGI(TAG, "DEBUG: usb_host_init() called");
     ESP_LOGI(TAG, "🚀 Initializing USB Host for APC UPS");
     ESP_LOGW(TAG, "⚠️ Note: Many ESP32-S3 dev boards don't expose USB OTG pins");
-
-    // Create mutex
-    ESP_LOGI(TAG, "DEBUG: Creating USB mutex");
-    usb_mutex = xSemaphoreCreateMutex();
-    if (usb_mutex == NULL) {
-        ESP_LOGE(TAG, "❌ Failed to create USB mutex");
-        return ESP_FAIL;
-    }
 
     // Create transfer mutex to serialize transfers
     transfer_mutex = xSemaphoreCreateMutex();
@@ -920,10 +741,16 @@ static bool ups_string_fetch(uint8_t index, char *out, size_t out_size, void *ct
  */
 static void generic_decode(uint8_t report_id, const uint8_t *buf, size_t len, uint8_t type)
 {
-    if (!pdc_map_valid || buf == NULL || len < 2) return;
+    if (!pdc_map_valid || buf == NULL || len == 0) return;
 
-    // buf[0] is the report ID; ups_map wants the payload after it.
-    ups_map_apply(&pdc_map, report_id, type, buf + 1, len - 1,
+    // When the descriptor uses Report IDs, buf[0] is the ID and the payload follows.
+    // Otherwise the entire buffer is the payload for report ID 0.
+    const uint8_t *payload = pdc_map.uses_report_ids ? (buf + 1) : buf;
+    size_t payload_len = pdc_map.uses_report_ids ? (len - 1) : len;
+    uint8_t rid = pdc_map.uses_report_ids ? report_id : 0;
+    if (payload_len == 0) return;
+
+    ups_map_apply(&pdc_map, rid, type, payload, payload_len,
                   &generic_metrics, ups_string_fetch, NULL);
 }
 
@@ -1038,6 +865,25 @@ void usb_host_task(void *arg)
             ESP_LOGI(TAG, "DEBUG: USB client event received (not timeout)");
         }
 
+        // Release interface and close handle in task context after DEV_GONE
+        if (pending_close_device != NULL) {
+            uint32_t drain_flags = 0;
+            usb_host_lib_handle_events(0, &drain_flags);
+            usb_host_client_handle_events(usb_client, 0);
+            if (interface_claimed) {
+                esp_err_t rel_err = usb_host_interface_release(usb_client, pending_close_device, HID_INTERFACE);
+                if (rel_err == ESP_OK || rel_err == ESP_ERR_NOT_FOUND) {
+                    interface_claimed = false;
+                }
+            }
+            if (!interface_claimed) {
+                esp_err_t cls_err = usb_host_device_close(usb_client, pending_close_device);
+                if (cls_err == ESP_OK || cls_err == ESP_ERR_NOT_FOUND) {
+                    pending_close_device = NULL;
+                }
+            }
+        }
+
         // If UPS is connected, try to read HID reports
         if (ups_connected && ups_device != NULL) {
             // One-shot: grab the device's own report descriptor so /hid can show
@@ -1072,7 +918,10 @@ void usb_host_task(void *arg)
                             ESP_LOGW(TAG, "🔌 %04X:%04X is a HID device but not a UPS "
                                           "(no Power Device page); releasing",
                                      attached_vid, attached_pid);
-                            usb_host_interface_release(usb_client, ups_device, HID_INTERFACE);
+                            if (interface_claimed) {
+                                usb_host_interface_release(usb_client, ups_device, HID_INTERFACE);
+                                interface_claimed = false;
+                            }
                             usb_host_device_close(usb_client, ups_device);
                             ups_device = NULL;
                             ups_connected = false;
@@ -1092,15 +941,22 @@ void usb_host_task(void *arg)
                     pdc_map_valid = false;
                     derived_poll_n = 0;
                 }
-                fetch_identity_strings();
+                if (ups_connected && ups_device != NULL) {
+                    fetch_identity_strings();
+                    need_initial_poll = true;
+                }
+            }
+
+            if (!ups_connected || ups_device == NULL) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
             }
 
             // Passive: Read interrupt transfers (UPS sends automatically)
             err = read_hid_report(report_buffer, sizeof(report_buffer), &report_len);
 
             if (err == ESP_OK && report_len > 0) {
-                // First byte is usually the report ID
-                uint8_t report_id = report_buffer[0];
+                uint8_t report_id = (pdc_map_valid && !pdc_map.uses_report_ids) ? 0 : report_buffer[0];
 
                 ESP_LOGD(TAG, "📥 HID Report ID: 0x%02X, Length: %d", report_id, report_len);
 
@@ -1111,9 +967,9 @@ void usb_host_task(void *arg)
                 generic_decode(report_id, report_buffer, report_len, HID_PDC_INPUT);
             }
 
-            // RE-ENABLED: Using correct Feature Report IDs from NUT exploration
-            // Poll on first loop and then every 20 loops (~40 seconds)
-            if (loop_count == 1 || loop_count % 20 == 0) {
+            // Poll on first cycle after enumeration and then every 20 loops
+            if (ups_connected && ups_device != NULL && (need_initial_poll || (loop_count % 20 == 0))) {
+                need_initial_poll = false;
                 /* Prefer the list derived from this device's own descriptor.
                  * The hardcoded APC list stays as a fallback for the case where
                  * the descriptor could not be read or parsed, so a device that
@@ -1126,6 +982,9 @@ void usb_host_task(void *arg)
                          (derived_poll_n > 0) ? "from descriptor" : "hardcoded fallback");
 
                 for (int i = 0; i < active_count; i++) {
+                    if (!ups_connected || ups_device == NULL) {
+                        break;
+                    }
                     uint8_t report_id = active_list[i];
                     err = get_hid_report(report_id, report_buffer, sizeof(report_buffer), &report_len);
 

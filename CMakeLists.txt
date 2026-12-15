@@ -10,7 +10,7 @@ file(READ "${CMAKE_CURRENT_LIST_DIR}/main/version.h" _version_h)
 # version into the app descriptor. IDF does the same for version.txt.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
              "${CMAKE_CURRENT_LIST_DIR}/main/version.h")
-string(REGEX MATCH "HMS_ESP_APC_VERSION[ \t]+\"([0-9]+\\.[0-9]+\\.[0-9]+)\"" _ "${_version_h}")
+string(REGEX MATCH "HMS_ESP_APC_VERSION[ \t]+\"([0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.]+)*)\"" _ "${_version_h}")
 if(NOT CMAKE_MATCH_1)
     message(FATAL_ERROR "Could not parse HMS_ESP_APC_VERSION from main/version.h")
 endif()

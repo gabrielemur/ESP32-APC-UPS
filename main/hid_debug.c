@@ -24,6 +24,11 @@ static void ensure_lock(void)
     }
 }
 
+void hid_debug_init(void)
+{
+    ensure_lock();
+}
+
 void hid_debug_record(uint8_t report_id, const uint8_t *data, size_t len, hid_dbg_src_t src)
 {
     if (data == NULL || len == 0) return;
@@ -77,6 +82,22 @@ const uint8_t *hid_debug_get_descriptor(size_t *len_out)
 {
     if (len_out) *len_out = desc_len;
     return desc_buf;
+}
+
+size_t hid_debug_copy_descriptor(uint8_t *out, size_t max_out)
+{
+    if (out == NULL || max_out == 0) return 0;
+
+    ensure_lock();
+    if (lock == NULL || xSemaphoreTake(lock, pdMS_TO_TICKS(50)) != pdTRUE) return 0;
+
+    size_t n = (desc_len < max_out) ? desc_len : max_out;
+    if (n > 0) {
+        memcpy(out, desc_buf, n);
+    }
+
+    xSemaphoreGive(lock);
+    return n;
 }
 
 int hid_debug_get_reports(hid_dbg_report_t *out, int max_out)

@@ -1,5 +1,30 @@
 # Changelog
 
+## v2026.12.0-beta1-gmg
+
+*2026-12-15 — Beta pre-release (fork `gmg-design/esp-apc`, unified ESP32-S3 build)*
+
+### Unified Single-Build Support (ESP32-S3 N16R8, SuperMini, DevKitC-1, S3-Zero)
+- **Runtime Status LED configuration in NVS & Web UI** (`led_status.c`, `http_server.c`, `main.c`): added `led_enabled`, `led_gpio`, `led_ws2812`, and `led_active_low` persisted in NVS (`led_en`, `led_gpio`, `led_ws`, `led_actlow`) with a **Status LED** card on `/` offering board presets (`GPIO 48 — N16R8 / N8R8 / SuperMini`, `GPIO 38 — DevKitC v1.1`, `GPIO 21 — ESP32-S3-Zero`, `Disabled`, `Custom...`) and driver mode selection (`WS2812 RGB`, `Plain GPIO active high/low`, `Disabled`).
+- **Default `GPIO48` & Octal PSRAM pin safety** (`Kconfig.projbuild`, `sdkconfig.defaults`, `led_status.c`): switched the default LED pin to `GPIO48` so one binary works out-of-the-box on ESP32-S3 N16R8 / N8R8 / SuperMini boards, and updated `led_status_pin_is_safe()` to reject GPIO `33..37` (reserved for Octal PSRAM/Flash on N8R8/N16R8) alongside strapping (`0, 3, 45, 46`), USB (`19, 20`), SPI flash (`26..32`), and UART0 (`43, 44`).
+- **CalVer versioning (`2026.12.0-beta1-gmg`)**: updated `CMakeLists.txt` version regex to support CalVer `-gmg` and `-betaN-gmg` suffixes stamped into `PROJECT_VER`.
+- **Automatic OTA rollback (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`)**: enabled bootloader-level OTA rollback (`sdkconfig.defaults`), added boot/runtime health verification in `main.c` (rolls back automatically if saved Wi-Fi or HTTP server fails on first boot after an OTA update, or confirms after 15s of stable STA + HTTP connectivity; unprovisioned portal boots confirm once the portal HTTP server is up), and surfaced running partition + pending-verify state in `/status` and `/ota` (`http_server.c`).
+
+### Critical Bug Fixes
+- **No boot loop on empty/invalid MQTT URL** (`mqtt_manager.c`, `main.c`): `mqtt_init()` validates `broker_url`, normalizes empty credentials to `NULL`, cleans up failed client starts, and returns non-fatally so `app_main()` keeps the Web UI and USB Host alive when MQTT is unconfigured or invalid.
+- **USB Host transfer lifecycle & memory safety** (`usb_host_manager.c`): replaced the shared `transfer_done` binary semaphore and `xSemaphoreGiveFromISR` callback misuse with per-transfer `usb_xfer_ctx_t` state; deferred freeing of timed-out EP0 control URBs to the callback (`ctx->abandoned`); unified control transfers in `usb_control_transfer_sync()` with `actual_num_bytes` underflow guards; added bounds checking in `get_string_descriptor()`; pumped both library and client events in `read_hid_report()` with endpoint `0x81` `halt`/`flush`/`clear` cancellation on timeout; claimed interface before marking device connected and moved `DEV_GONE` interface release / device close safely to task context.
+- **HID parser & simulation task safety** (`apc_hid_parser.c`, `main.c`): fixed `log_hex_dump()` stack buffer bounds (`ascii_str`), guarded report `0x60` (`length >= 3`), replaced `strncpy` with `strlcpy` and added NULL/zero guards in `apc_hid_format_status()`; added `apc_hid_set_metrics()` and fixed `simulate_ups_data_task()` (with a 4096-byte stack) instead of feeding struct bytes to `apc_hid_parse_report()`.
+
+### Concurrency, MQTT & Network Fixes
+- **Thread-safe metrics & disconnect invalidation** (`apc_hid_parser.c`, `hid_debug.c`, `usb_host_manager.c`): added `metrics_mutex` with `apc_hid_get_metrics_snapshot()` and `apc_hid_invalidate_metrics()` (called on `DEV_GONE` to stop stale publishes), plus `hid_debug_init()` and `hid_debug_copy_descriptor()`.
+- **USB HID polling & descriptor edge cases** (`usb_host_manager.c`): added `need_initial_poll` for immediate feature polling on hot-plug and fixed `generic_decode()` when `!pdc_map.uses_report_ids`.
+- **MQTT discovery & clean build** (`mqtt_manager.c`, `main.c`): added `json_escape()` and bounded `snprintf` payload assembly in `mqtt_publish_discovery()`, removed the `-Wunused-variable` warning in `mqtt_event_handler()`, and re-publishes Home Assistant discovery on reconnect or once real USB identity strings arrive.
+- **DNS Hijack, Wi-Fi scan & HTTP Server hardening** (`dns_hijack.c`, `wifi_manager.c`, `http_server.c`): guarded truncated DNS queries and fixed socket close-race in `dns_hijack_stop()`; added NULL guard in `wifi_is_connected()`, exact SSID deduplication (`strcmp`), and clamped `snprintf` in `scan_json_escape()`; added HTML escaping in `/status`, 1024-byte looped POST body reading in `/save`, hex validation in `url_decode()`, looped suffix matching in `get_form_value()`, bounded OTA recv timeout retries, and clamped `/hid` hex dumps.
+
+### Build Artifacts (`2026.12.0-beta1-gmg`, ESP32-S3 4 MB A/B OTA)
+- **`esp-apc-2026.12.0-beta1-gmg.bin`** (OTA app): `1,079,696 B` (`0x107990`, 45% free in `0x1e0000` OTA slot)
+- **`esp-apc-2026.12.0-beta1-gmg-merged.bin`** (full flash at `0x0`): `1,210,768 B` (`0x127990`)
+
 ## v1.16.3
 
 ### A board no longer drops off the network for good after a WiFi outage

@@ -89,6 +89,9 @@ void apc_hid_set_string(apc_string_id_t which, const char *value);
 void apc_hid_parser_init(void);
 bool apc_hid_parse_report(uint8_t report_id, const uint8_t *data, size_t length, ups_metrics_t *metrics);
 const ups_metrics_t* apc_hid_get_metrics(void);
+bool apc_hid_get_metrics_snapshot(ups_metrics_t *out);
+void apc_hid_set_metrics(const ups_metrics_t *metrics);
+void apc_hid_invalidate_metrics(void);
 void apc_hid_format_status(const ups_status_t *status, char *buffer, size_t buffer_size);
 
 #endif // APC_HID_PARSER_H

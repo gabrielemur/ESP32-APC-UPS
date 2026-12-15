@@ -23,9 +23,11 @@ static volatile bool        s_test_mode = false;
 static uint8_t  s_test_r = 0, s_test_g = 0, s_test_b = 0;
 
 static led_strip_handle_t s_strip = NULL;
-static int   s_gpio   = CONFIG_STATUS_LED_GPIO;
-static bool  s_ws2812 = CONFIG_STATUS_LED_WS2812;
-static char  s_info[128] = "uninitialised";
+static bool s_enabled    = false;
+static int  s_gpio       = -1;
+static bool s_ws2812     = true;
+static bool s_active_low = false;
+static char s_info[128]  = "uninitialised";
 
 /* Guards s_strip. /led can rebind to another pin from the HTTP task while the
  * LED task is mid-refresh; without this the handle is freed underneath it and
@@ -37,17 +39,14 @@ static SemaphoreHandle_t s_lock = NULL;
 
 static void led_write_rgb_locked(uint8_t r, uint8_t g, uint8_t b)
 {
+    if ((!s_enabled && !s_test_mode) || s_gpio < 0) return;
     if (s_ws2812) {
         if (!s_strip) return;
         led_strip_set_pixel(s_strip, 0, r, g, b);
         led_strip_refresh(s_strip);
     } else {
         bool on = (r || g || b);
-#if CONFIG_STATUS_LED_ACTIVE_LOW
-        gpio_set_level(s_gpio, on ? 0 : 1);
-#else
-        gpio_set_level(s_gpio, on ? 1 : 0);
-#endif
+        gpio_set_level(s_gpio, (on ^ s_active_low) ? 1 : 0);
     }
 }
 
@@ -66,18 +65,28 @@ static void led_write(bool on)
 
 /* Bring the LED up on the given pin. Safe to call repeatedly: any previous
  * RMT channel is released first. */
-static esp_err_t led_hw_init(int gpio, bool ws2812)
+static esp_err_t led_hw_init(int gpio, bool ws2812, bool active_low)
 {
     LED_LOCK();
+    if (!led_status_pin_is_safe(gpio)) {
+        snprintf(s_info, sizeof(s_info), "GPIO%d rejected (unsafe/reserved pin)", gpio);
+        ESP_LOGW(TAG, "%s", s_info);
+        LED_UNLOCK();
+        return ESP_ERR_INVALID_ARG;
+    }
+
     if (s_strip) {
         led_strip_del(s_strip);
         s_strip = NULL;
     }
     /* Return the old pin to a known state before moving on. */
-    gpio_reset_pin(s_gpio);
+    if (s_gpio >= 0 && led_status_pin_is_safe(s_gpio)) {
+        gpio_reset_pin(s_gpio);
+    }
 
-    s_gpio   = gpio;
-    s_ws2812 = ws2812;
+    s_gpio       = gpio;
+    s_ws2812     = ws2812;
+    s_active_low = active_low;
 
     if (ws2812) {
         led_strip_config_t strip_cfg = {
@@ -94,6 +103,8 @@ static esp_err_t led_hw_init(int gpio, bool ws2812)
         };
         esp_err_t err = led_strip_new_rmt_device(&strip_cfg, &rmt_cfg, &s_strip);
         if (err != ESP_OK) {
+            s_enabled = false;
+            s_gpio    = -1;
             snprintf(s_info, sizeof(s_info), "WS2812 GPIO%d FAILED: %s",
                      gpio, esp_err_to_name(err));
             ESP_LOGE(TAG, "%s", s_info);
@@ -101,6 +112,7 @@ static esp_err_t led_hw_init(int gpio, bool ws2812)
             return err;
         }
         led_strip_clear(s_strip);
+        s_enabled = true;
         snprintf(s_info, sizeof(s_info), "WS2812 on GPIO%d, ok", gpio);
     } else {
         gpio_config_t io = {
@@ -110,8 +122,19 @@ static esp_err_t led_hw_init(int gpio, bool ws2812)
             .pull_down_en = GPIO_PULLDOWN_DISABLE,
             .intr_type    = GPIO_INTR_DISABLE,
         };
-        gpio_config(&io);
-        snprintf(s_info, sizeof(s_info), "plain GPIO%d, ok", gpio);
+        esp_err_t err = gpio_config(&io);
+        if (err != ESP_OK) {
+            s_enabled = false;
+            s_gpio    = -1;
+            snprintf(s_info, sizeof(s_info), "plain GPIO%d FAILED: %s",
+                     gpio, esp_err_to_name(err));
+            ESP_LOGE(TAG, "%s", s_info);
+            LED_UNLOCK();
+            return err;
+        }
+        s_enabled = true;
+        snprintf(s_info, sizeof(s_info), "plain GPIO%d (%s), ok",
+                 gpio, active_low ? "active-low" : "active-high");
     }
 
     ESP_LOGI(TAG, "💡 Status LED: %s", s_info);
@@ -121,12 +144,18 @@ static esp_err_t led_hw_init(int gpio, bool ws2812)
 
 static void led_task(void *arg)
 {
+    (void)arg;
     bool phase = false;
 
     while (1) {
         if (s_test_mode) {
             led_write_rgb(s_test_r, s_test_g, s_test_b);
             vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+
+        if (!s_enabled) {
+            vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
 
@@ -146,11 +175,26 @@ static void led_task(void *arg)
     }
 }
 
-esp_err_t led_status_init(void)
+esp_err_t led_status_init(bool enabled, int gpio, bool ws2812, bool active_low)
 {
-    s_lock = xSemaphoreCreateMutex();
-    esp_err_t err = led_hw_init(CONFIG_STATUS_LED_GPIO, CONFIG_STATUS_LED_WS2812);
-    led_write(false);
+    if (s_lock == NULL) {
+        s_lock = xSemaphoreCreateMutex();
+    }
+
+    esp_err_t err = ESP_OK;
+    if (enabled) {
+        err = led_hw_init(gpio, ws2812, active_low);
+        if (err == ESP_OK) {
+            led_write(false);
+        }
+    } else {
+        s_enabled    = false;
+        s_gpio       = -1;
+        s_ws2812     = ws2812;
+        s_active_low = active_low;
+        snprintf(s_info, sizeof(s_info), "disabled");
+        ESP_LOGI(TAG, "💡 Status LED: disabled");
+    }
 
     if (xTaskCreate(led_task, "led_status", 2560, NULL, 2, NULL) != pdPASS) {
         ESP_LOGE(TAG, "failed to create LED task");
@@ -166,7 +210,7 @@ void led_status_set(led_state_t state)
 
 esp_err_t led_status_reinit(int gpio, bool ws2812)
 {
-    return led_hw_init(gpio, ws2812);
+    return led_hw_init(gpio, ws2812, s_active_low);
 }
 
 void led_status_test(uint8_t r, uint8_t g, uint8_t b)
@@ -185,18 +229,20 @@ const char *led_status_info(void)
     return s_info;
 }
 
-/* Pins we must not touch on this board:
+/* Pins we must not touch on ESP32-S3 boards:
  *   0, 3, 45, 46  strapping
  *   19, 20        USB D-/D+, in use for the UPS host link
  *   26..32        SPI flash / PSRAM
+ *   33..37        Octal PSRAM / Flash on N8R8 and N16R8 modules
  *   43, 44        UART0 TX/RX
  * Everything else on an ESP32-S3 is fair game as a plain output. */
-static bool pin_is_safe(int p)
+bool led_status_pin_is_safe(int p)
 {
     if (p < 0 || p > 48)                return false;
     if (p == 0 || p == 3 || p == 45 || p == 46) return false;
     if (p == 19 || p == 20)             return false;
     if (p >= 26 && p <= 32)             return false;
+    if (p >= 33 && p <= 37)             return false;
     if (p == 43 || p == 44)             return false;
     return true;
 }
@@ -215,7 +261,7 @@ const char *led_status_sweep(int from, int to, int level)
     size_t used = 0;
 
     for (int p = from; p <= to; p++) {
-        if (!pin_is_safe(p)) continue;
+        if (!led_status_pin_is_safe(p)) continue;
         if (p == s_gpio && s_ws2812) continue;   /* leave the RMT pin bound */
 
         gpio_config_t io = {
@@ -229,8 +275,13 @@ const char *led_status_sweep(int from, int to, int level)
         gpio_set_level(p, level ? 1 : 0);
 
         n++;
-        if (used < sizeof(list) - 8)
-            used += snprintf(list + used, sizeof(list) - used, "%d ", p);
+        if (used < sizeof(list) - 8) {
+            int w = snprintf(list + used, sizeof(list) - used, "%d ", p);
+            if (w > 0) {
+                size_t rem = sizeof(list) - used - 1;
+                used += ((size_t)w < rem) ? (size_t)w : rem;
+            }
+        }
     }
 
     snprintf(s_sweep, sizeof(s_sweep), "drove %d pin(s) %s in [%d..%d]: %s\n",

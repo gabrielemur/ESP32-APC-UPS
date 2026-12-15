@@ -274,6 +274,7 @@ esp_err_t wifi_wait_connected(uint32_t timeout_ms)
 
 bool wifi_is_connected(void)
 {
+    if (s_wifi_event_group == NULL) return false;
     EventBits_t bits = xEventGroupGetBits(s_wifi_event_group);
     return (bits & WIFI_CONNECTED_BIT) != 0;
 }
@@ -297,6 +298,7 @@ static char s_scan_json[1024] = "[]";
  * document and leave the portal with an empty picker. */
 static void scan_json_escape(char *dst, const char *src, size_t dst_size)
 {
+    if (dst == NULL || dst_size == 0) return;
     size_t di = 0;
     while (*src && di + 7 < dst_size) {
         unsigned char c = (unsigned char)*src++;
@@ -304,8 +306,15 @@ static void scan_json_escape(char *dst, const char *src, size_t dst_size)
             case '"':  dst[di++] = '\\'; dst[di++] = '"';  break;
             case '\\': dst[di++] = '\\'; dst[di++] = '\\'; break;
             default:
-                if (c < 0x20) di += snprintf(dst + di, dst_size - di, "\\u%04x", c);
-                else          dst[di++] = (char)c;
+                if (c < 0x20) {
+                    int w = snprintf(dst + di, dst_size - di, "\\u%04x", c);
+                    if (w > 0) {
+                        size_t rem = dst_size - di - 1;
+                        di += ((size_t)w < rem) ? (size_t)w : rem;
+                    }
+                } else {
+                    dst[di++] = (char)c;
+                }
         }
     }
     dst[di] = '\0';
@@ -352,20 +361,29 @@ static void do_scan_and_cache(void)
         const char *ssid = (const char *)aps[i].ssid;
         if (ssid[0] == '\0') continue;              /* hidden, nothing to show */
 
+        bool dup = false;
+        for (uint16_t j = 0; j < i; j++) {
+            if (strcmp(ssid, (const char *)aps[j].ssid) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
         char esc[132];                              /* 32 chars * 6 for \u00XX */
         scan_json_escape(esc, ssid, sizeof(esc));
 
-        /* strstr on the accumulated text is enough to spot a repeat: every entry
-         * already in the buffer is wrapped in the same quotes. */
         char probe[136];
-        snprintf(probe, sizeof(probe), "\"%s\"", esc);
-        if (kept && strstr(s_scan_json, probe)) continue;
+        int plen = snprintf(probe, sizeof(probe), "\"%s\"", esc);
+        if (plen < 0 || plen >= (int)sizeof(probe)) continue;
 
-        size_t need = strlen(probe) + 2;            /* comma + closing bracket */
+        size_t probe_len = (size_t)plen;
+        size_t need = probe_len + 2;                /* comma + closing bracket */
         if (pos + need >= sizeof(s_scan_json)) break;
 
         if (kept) s_scan_json[pos++] = ',';
-        pos += snprintf(s_scan_json + pos, sizeof(s_scan_json) - pos, "%s", probe);
+        memcpy(s_scan_json + pos, probe, probe_len);
+        pos += probe_len;
         kept++;
     }
     s_scan_json[pos++] = ']';

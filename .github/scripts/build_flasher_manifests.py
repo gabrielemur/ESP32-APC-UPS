@@ -1,32 +1,23 @@
 #!/usr/bin/env python3
 """Write the ESP Web Tools manifests for the web flasher, then check them.
 
-Called by .github/workflows/pages.yml against the directory holding the merged
-images already downloaded from a release:
+Called by .github/workflows/pages.yml against the directory holding the unified
+factory image downloaded from a release:
 
-    build_flasher_manifests.py site/firmware 1.16.1
-
-A manifest that names a file which is not there, or that does not parse, fails
-silently in the browser as a button that appears to do nothing. That is worth
-catching in CI rather than in someone else's hands, so every manifest is read
-back and its firmware confirmed present and plausibly sized.
+    build_flasher_manifests.py site/firmware 2026.12.0-gmg
 """
 
 import json
 import sys
 from pathlib import Path
 
-# profile -> (label shown while flashing, asset name suffix)
-#
-# Both entries are full-flash images written at offset 0, so each manifest needs
-# a single part and nothing here has to track partitions.csv. The two builds
-# differ only in the status LED pin; see .github/workflows/build.yml.
-PROFILES = {
-    "default": ("ESP32-S3-Zero", "merged.bin"),
-    "n8r8": ("ESP32-S3-DevKitC-1", "n8r8-merged.bin"),
-}
+MANIFEST_NAMES = (
+    ("manifest.json", "Unified ESP32-S3"),
+    ("manifest-default.json", "ESP32-S3-Zero"),
+    ("manifest-n8r8.json", "ESP32-S3-DevKitC-1"),
+)
 
-# A merged image is ~1.2MB. Anything far below that is a truncated download or
+# A factory image is ~1.2MB. Anything far below that is a truncated download or
 # an error page saved under a .bin name.
 MIN_PLAUSIBLE_BYTES = 500_000
 
@@ -37,22 +28,23 @@ def main(argv: list[str]) -> int:
         return 2
 
     firmware_dir, version = Path(argv[1]), argv[2]
+    filename = f"esp-apc-{version}-factory.bin"
 
-    for profile, (label, suffix) in PROFILES.items():
+    for manifest_name, label in MANIFEST_NAMES:
         manifest = {
-            "name": f"hms-esp-apc ({label})",
+            "name": f"esp-apc ({label})",
             "version": version,
             "new_install_prompt_erase": True,
             "builds": [
                 {
                     "chipFamily": "ESP32-S3",
                     "parts": [
-                        {"path": f"hms-esp-apc-{version}-{suffix}", "offset": 0}
+                        {"path": filename, "offset": 0}
                     ],
                 }
             ],
         }
-        path = firmware_dir / f"manifest-{profile}.json"
+        path = firmware_dir / manifest_name
         path.write_text(json.dumps(manifest, indent=2) + "\n")
 
     return verify(firmware_dir)
@@ -62,10 +54,10 @@ def verify(firmware_dir: Path) -> int:
     """Read every manifest back the way the browser will, and prove it resolves."""
     failed = False
 
-    manifests = sorted(firmware_dir.glob("manifest-*.json"))
-    if len(manifests) != len(PROFILES):
+    manifests = sorted(firmware_dir.glob("manifest*.json"))
+    if len(manifests) != len(MANIFEST_NAMES):
         print(
-            f"::error::wrote {len(PROFILES)} manifests but found {len(manifests)}"
+            f"::error::wrote {len(MANIFEST_NAMES)} manifests but found {len(manifests)}"
         )
         return 1
 
@@ -89,7 +81,7 @@ def verify(firmware_dir: Path) -> int:
                 if size < MIN_PLAUSIBLE_BYTES:
                     print(
                         f"::error file={path}::{part['path']} is only {size} bytes, "
-                        "which is too small to be a merged image"
+                        "which is too small to be a factory image"
                     )
                     failed = True
 

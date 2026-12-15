@@ -82,8 +82,7 @@ jobs:
         run: |
           mkdir -p site/firmware
           gh release download "$TAG" \
-             --pattern "hms-esp-apc-$VERSION-merged.bin" \
-             --pattern "hms-esp-apc-$VERSION-n8r8-merged.bin" \
+             --pattern "esp-apc-$VERSION-factory.bin" \
              --dir site/firmware
 
       - name: Assemble the site

@@ -59,7 +59,7 @@ jobs:
           path: dist
 
       # Pull this version's section out of CHANGELOG.md: everything between its
-      # own "## vX.Y.Z" heading and the next "## " heading.
+      # own "## vX.Y.Z..." heading and the next "## " heading.
       - name: Build release notes
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -69,34 +69,40 @@ jobs:
             echo
             echo "## Install"
             echo
-            echo "Updating a board already on v1.13.0 or later: upload \`hms-esp-apc-$VERSION.bin\` on the device's web UI OTA page."
+            echo "### First installation / USB flash (or bootloader update for OTA rollback)"
             echo
-            echo "Blank board, or anything on v1.11.0 or earlier: those builds predate the dual-OTA partition table, so the first hop has to be over USB."
+            echo "Flash \`esp-apc-$VERSION-factory.bin\` at offset \`0x0\` (includes rollback-enabled bootloader + A/B partition table + app):"
             echo
+            echo '```bash'
+            echo "esptool.py --chip esp32s3 write_flash 0x0 esp-apc-$VERSION-factory.bin"
             echo '```'
-            echo "esptool.py --chip esp32s3 write_flash 0x0 hms-esp-apc-$VERSION-merged.bin"
+            echo
+            echo "### Over-the-Air (OTA) update (existing A/B boards)"
+            echo
+            echo "Upload \`esp-apc-$VERSION-ota.bin\` via the Web UI (\`/\` -> Firmware Update) or via \`curl\`:"
+            echo
+            echo '```bash'
+            echo "curl -X POST --data-binary @esp-apc-$VERSION-ota.bin http://<device-ip>/ota"
             echo '```'
             echo
-            echo "No credentials are baked in. A board with no saved WiFi comes up as the \`APC-XXXX\` SoftAP at 192.168.4.1 for setup, and NVS survives a reflash, so an already-provisioned board keeps its settings."
+            echo "Verify checksums with \`sha256sum -c SHA256SUMS.txt\`."
+            echo
+            echo "No credentials are baked in. A board with no saved WiFi comes up as the \`APC-XXXX\` SoftAP at \`192.168.4.1\` for setup, and NVS survives OTA updates."
           } >> notes.md
           cat notes.md
 
       - uses: softprops/action-gh-release@v3
         with:
-          name: v${{ needs.verify.outputs.version }}
+          name: Release ${{ needs.verify.outputs.version }}
+          prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
           body_path: notes.md
           files: dist/*
           fail_on_unmatched_files: true
 
-  # Republish the web flasher against the release just made. This has to be an
-  # explicit call: the release above is created with GITHUB_TOKEN, and GitHub
-  # does not let a token-created release trigger another workflow, so pages.yml's
-  # own `on: release` never sees it.
-  #
-  # A reusable workflow runs with the calling job's permissions, so the ones
-  # deploy-pages needs are granted here rather than inherited.
+  # Republish the web flasher against stable releases only (skip alpha/beta/rc).
   pages:
     name: publish web flasher
+    if: ${{ !contains(github.ref, 'alpha') && !contains(github.ref, 'beta') && !contains(github.ref, 'rc') }}
     needs: [verify, publish]
     uses: ./.github/workflows/pages.yml
     permissions:

@@ -9,6 +9,7 @@
 - **Default `GPIO48` & Octal PSRAM pin safety** (`Kconfig.projbuild`, `sdkconfig.defaults`, `led_status.c`): switched the default LED pin to `GPIO48` so one binary works out-of-the-box on ESP32-S3 N16R8 / N8R8 / SuperMini boards, and updated `led_status_pin_is_safe()` to reject GPIO `33..37` (reserved for Octal PSRAM/Flash on N8R8/N16R8) alongside strapping (`0, 3, 45, 46`), USB (`19, 20`), SPI flash (`26..32`), and UART0 (`43, 44`).
 - **CalVer versioning (`2026.12.0-beta1-gmg`)**: updated `CMakeLists.txt` version regex to support CalVer `-gmg` and `-betaN-gmg` suffixes stamped into `PROJECT_VER`.
 - **Automatic OTA rollback (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`)**: enabled bootloader-level OTA rollback (`sdkconfig.defaults`), added boot/runtime health verification in `main.c` (rolls back automatically if saved Wi-Fi or HTTP server fails on first boot after an OTA update, or confirms after 15s of stable STA + HTTP connectivity; unprovisioned portal boots confirm once the portal HTTP server is up), and surfaced running partition + pending-verify state in `/status` and `/ota` (`http_server.c`).
+- **Unified CI & release workflow** (`.github/workflows/build.yml`, `release.yml`, `pages.yml`, `build_flasher_manifests.py`): updated CI to build the single unified ESP32-S3 image, assert `GPIO48` + rollback enabled, and stage `esp-apc-<ver>-factory.bin`, `esp-apc-<ver>-ota.bin`, and `SHA256SUMS.txt`.
 
 ### Critical Bug Fixes
 - **No boot loop on empty/invalid MQTT URL** (`mqtt_manager.c`, `main.c`): `mqtt_init()` validates `broker_url`, normalizes empty credentials to `NULL`, cleans up failed client starts, and returns non-fatally so `app_main()` keeps the Web UI and USB Host alive when MQTT is unconfigured or invalid.
@@ -22,8 +23,9 @@
 - **DNS Hijack, Wi-Fi scan & HTTP Server hardening** (`dns_hijack.c`, `wifi_manager.c`, `http_server.c`): guarded truncated DNS queries and fixed socket close-race in `dns_hijack_stop()`; added NULL guard in `wifi_is_connected()`, exact SSID deduplication (`strcmp`), and clamped `snprintf` in `scan_json_escape()`; added HTML escaping in `/status`, 1024-byte looped POST body reading in `/save`, hex validation in `url_decode()`, looped suffix matching in `get_form_value()`, bounded OTA recv timeout retries, and clamped `/hid` hex dumps.
 
 ### Build Artifacts (`2026.12.0-beta1-gmg`, ESP32-S3 4 MB A/B OTA)
-- **`esp-apc-2026.12.0-beta1-gmg.bin`** (OTA app): `1,079,696 B` (`0x107990`, 45% free in `0x1e0000` OTA slot)
-- **`esp-apc-2026.12.0-beta1-gmg-merged.bin`** (full flash at `0x0`): `1,210,768 B` (`0x127990`)
+- **`esp-apc-2026.12.0-beta1-gmg-factory.bin`** (first USB install / full flash at `0x0`, includes rollback-enabled bootloader + A/B partition table + app): `1,210,768 B` (`0x127990`)
+- **`esp-apc-2026.12.0-beta1-gmg-ota.bin`** (OTA app update via Web UI / `curl`): `1,079,696 B` (`0x107990`, 45% free in `0x1e0000` OTA slot)
+- **`SHA256SUMS.txt`**: SHA-256 checksums for both binaries
 
 ## v1.16.3
 

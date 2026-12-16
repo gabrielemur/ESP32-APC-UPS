@@ -362,6 +362,7 @@ void app_main(void)
         start_portal = true;
     } else {
         ESP_LOGI(TAG, "📶 Initializing WiFi...");
+        wifi_set_ps_none(app_config.wifi_ps_none);
         ESP_ERROR_CHECK(wifi_connect_sta(app_config.wifi_ssid, app_config.wifi_pass));
 
         if (wifi_wait_connected(60000) != ESP_OK) {
@@ -389,7 +390,26 @@ void app_main(void)
             ESP_LOGI(TAG, "✅ OTA image confirmed in unprovisioned portal mode (%s)",
                      esp_err_to_name(ok_err));
         }
-        return;   /* httpd + DNS tasks keep running; saving reboots the device */
+        if (app_config.provisioned) {
+            /* Fallback portal after a power outage: if nobody connects for 5 minutes,
+               reboot to retry the saved WiFi network (e.g. router took longer to boot). */
+            const int portal_timeout_s = 300;
+            int idle_s = 0;
+            ESP_LOGI(TAG, "⏱️  Provisioned fallback portal: rebooting to retry \"%s\" after %ds idle",
+                     app_config.wifi_ssid, portal_timeout_s);
+            while (idle_s < portal_timeout_s) {
+                vTaskDelay(pdMS_TO_TICKS(5000));
+                if (wifi_portal_client_count() > 0) {
+                    idle_s = 0;
+                } else {
+                    idle_s += 5;
+                }
+            }
+            ESP_LOGW(TAG, "🔄 No portal client for %ds — rebooting to retry \"%s\"",
+                     portal_timeout_s, app_config.wifi_ssid);
+            esp_restart();
+        }
+        return;   /* unprovisioned portal stays up indefinitely; saving reboots the device */
     }
 
     led_status_set(LED_STATE_WIFI_UP);   /* solid red: joined */

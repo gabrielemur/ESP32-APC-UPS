@@ -1,5 +1,5 @@
 # Publishes the browser-based flasher at
-#   https://hms-homelab.github.io/hms-esp-apc/
+#   https://gmg-design.github.io/esp-apc/
 #
 # Runs after a release is published, so the page always offers whatever the
 # newest release contains. It never builds firmware: it takes the merged images

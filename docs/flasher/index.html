@@ -1,13 +1,13 @@
 <!doctype html>
 <!--
-  Web flasher for hms-esp-apc.
+  Web flasher for esp-apc (gmg-design/esp-apc).
 
   This page is not served from the repository. .github/workflows/pages.yml
   copies it to the Pages site, fills in the __VERSION__ placeholders below, and
-  drops the release's merged images and their manifests into firmware/ next to
-  it. The firmware has to be same-origin: GitHub release assets are served
-  without an Access-Control-Allow-Origin header, so a browser cannot fetch them
-  from here.
+  drops the release's unified factory image and manifest.json into firmware/
+  next to it. The firmware has to be same-origin: GitHub release assets are
+  served without an Access-Control-Allow-Origin header, so a browser cannot
+  fetch them from here.
 
   Nothing is installed to use this. esp-web-tools drives esptool over Web
   Serial, which means Chrome or Edge on a desktop, over HTTPS.
@@ -16,283 +16,440 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Flash hms-esp-apc</title>
-<meta name="description" content="Flash the hms-esp-apc UPS bridge firmware onto an ESP32-S3 from your browser.">
-<!-- Inline so the page stays a single file and never 404s for a favicon. -->
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%236ea8fe'/%3E%3Cpath d='M8.6 2.5 4.2 9.1h3l-.8 4.4 4.4-6.6h-3z' fill='%230b1220'/%3E%3C/svg%3E">
+<title>Flash esp-apc — Unified ESP32-S3 Firmware</title>
+<meta name="description" content="Flash the unified esp-apc USB HID-to-MQTT UPS bridge firmware onto an ESP32-S3 from your browser.">
+<!-- Inline GMG favicon so the page stays a single file and never 404s. -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23091B3A' stroke='%230088FF' stroke-width='2'/%3E%3Cpolygon points='16,7 24,11.5 24,15 16,11.5' fill='%230088FF'/%3E%3Cpolygon points='10,16 16,20 22,16 22,20.5 16,24.5 10,20.5' fill='%23FF6A00'/%3E%3Ccircle cx='9.5' cy='12.5' r='1.8' fill='none' stroke='%2338B6FF' stroke-width='1.5'/%3E%3C/svg%3E">
 <style>
   :root {
     color-scheme: dark;
-    --bg: #12141c;
-    --panel: #1a1d27;
-    --panel-hi: #222634;
-    --line: #2e3342;
-    --text: #e6e8ee;
-    --muted: #9aa1b1;
-    --accent: #6ea8fe;
-    --accent-ink: #0b1220;
-    --warn: #f0b849;
-    --ok: #5fd08a;
+    --bg: #07142B;
+    --navy: #091B3A;
+    --surface: #0B2044;
+    --surface2: #0F2A56;
+    --line: #1B4079;
+    --blue: #0057B8;
+    --blue2: #0088FF;
+    --cyan: #38B6FF;
+    --orange: #FF6A00;
+    --orange2: #FF9100;
+    --text: #EAF2FF;
+    --muted: #8BA6CC;
+    --ok: #34D399;
+    --err: #FF5A5F;
+    --warn: #FF9100;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    padding: 2.5rem 1.25rem 4rem;
-    background: var(--bg);
+    padding: 2rem 1.25rem 3.5rem;
+    min-height: 100vh;
+    background: linear-gradient(180deg, #061126 0%, var(--navy) 100%);
     color: var(--text);
-    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-          "Helvetica Neue", Arial, sans-serif;
+    font: 15px/1.6 Inter, "Space Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   }
-  main { max-width: 46rem; margin: 0 auto; }
-  h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 .35rem; letter-spacing: -.02em; }
-  h2 { font-size: 1.05rem; margin: 2.25rem 0 .75rem; letter-spacing: -.01em; }
-  p { margin: 0 0 1rem; }
-  .sub { color: var(--muted); margin-bottom: 2rem; }
-  .sub code { color: var(--text); }
+  main { max-width: 48rem; margin: 0 auto; }
+
+  .hdr, .card {
+    position: relative;
+    overflow: hidden;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  .hdr::before, .card::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--blue), var(--blue2) 68%, var(--orange));
+  }
+  .hdr {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 16px 20px;
+    margin-bottom: 16px;
+  }
+  .logo { height: 44px; width: auto; flex: none; display: block; }
+  .hdr-txt { flex: 1; min-width: 0; }
+  h1 { margin: 0; font-size: 1.5rem; line-height: 1.2; font-weight: 700; letter-spacing: .01em; }
+  .sub {
+    margin-top: 4px;
+    color: var(--muted);
+    font-size: .875rem;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .ver {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    color: var(--cyan);
+    font-size: .78rem;
+    font-weight: 600;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .card { padding: 18px 20px; margin-bottom: 14px; }
+  h2 {
+    margin: 0 0 12px;
+    font-size: .95rem;
+    text-transform: uppercase;
+    letter-spacing: .08em;
+    color: var(--text);
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  h2::before {
+    content: '';
+    width: 8px; height: 8px;
+    border: 2px solid var(--orange);
+    border-radius: 50%;
+    flex: none;
+    box-shadow: 0 0 0 2px rgba(255, 106, 0, .18);
+  }
+  p { margin: 0 0 .85rem; }
+  p:last-child { margin-bottom: 0; }
   code, kbd {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: .875em;
+    font-size: .85em;
+    background: var(--bg);
+    color: var(--cyan);
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
   }
-  kbd {
-    background: var(--panel-hi); border: 1px solid var(--line);
-    border-radius: 4px; padding: .1em .4em;
-  }
-  a { color: var(--accent); }
+  a { color: var(--cyan); text-decoration: none; }
+  a:hover { text-decoration: underline; }
 
-  /* Board picker */
-  .boards { display: grid; gap: .75rem; margin: 0 0 1.5rem; }
+  /* Supported board cards */
+  .boards { display: grid; gap: .75rem; margin: .85rem 0 0; }
   @media (min-width: 34rem) { .boards { grid-template-columns: 1fr 1fr; } }
   .board {
-    display: block; cursor: pointer; padding: 1rem 1.1rem;
-    background: var(--panel); border: 1px solid var(--line);
-    border-radius: 10px; transition: border-color .12s, background .12s;
+    padding: .85rem 1rem;
+    background: var(--surface2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
   }
-  .board:hover { background: var(--panel-hi); }
-  .board input { position: absolute; opacity: 0; pointer-events: none; }
-  .board:has(input:checked) { border-color: var(--accent); background: var(--panel-hi); }
-  .board:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .board .name { font-weight: 600; display: block; }
-  .board .detail { color: var(--muted); font-size: .875rem; display: block; margin-top: .15rem; }
+  .board .name { font-weight: 700; display: block; color: var(--text); }
+  .board .detail { color: var(--muted); font-size: .84rem; display: block; margin-top: .2rem; }
+  .board .badge {
+    display: inline-block;
+    margin-top: .45rem;
+    padding: 1px 7px;
+    border-radius: 3px;
+    font-size: .75rem;
+    font-weight: 600;
+    background: var(--bg);
+    color: var(--cyan);
+    border: 1px solid var(--line);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
 
   /* Flash panel */
   .flash {
-    background: var(--panel); border: 1px solid var(--line);
-    border-radius: 10px; padding: 1.5rem; text-align: center;
+    background: var(--surface2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 1.5rem 1.25rem;
+    text-align: center;
+    margin: 1rem 0;
   }
-  esp-web-install-button { --esp-tools-button-color: var(--accent); }
+  esp-web-install-button {
+    --esp-tools-button-color: #FF6A00;
+    --esp-tools-button-text-color: #ffffff;
+  }
   button.primary {
-    font: inherit; font-weight: 600; cursor: pointer;
-    background: var(--accent); color: var(--accent-ink);
-    border: 0; border-radius: 8px; padding: .7rem 1.6rem;
+    font: inherit;
+    font-weight: 700;
+    letter-spacing: .04em;
+    cursor: pointer;
+    background: linear-gradient(135deg, var(--orange), var(--orange2));
+    color: #fff;
+    border: 0;
+    border-radius: 6px;
+    padding: .78rem 1.8rem;
   }
-  button.primary:hover { filter: brightness(1.08); }
+  button.primary:hover { filter: brightness(1.1); }
   .unsupported {
-    color: var(--warn); margin: 0; text-align: left;
+    color: var(--warn);
+    margin: 0;
+    text-align: left;
   }
-  .flash-note { color: var(--muted); font-size: .875rem; margin: .9rem 0 0; }
+  .flash-note { color: var(--muted); font-size: .85rem; margin: .9rem 0 0; }
 
-  /* Content blocks */
-  ol, ul { margin: 0 0 1rem; padding-left: 1.25rem; }
+  ol, ul { margin: 0 0 .9rem; padding-left: 1.3rem; }
+  ol:last-child, ul:last-child { margin-bottom: 0; }
   li { margin-bottom: .4rem; }
+
   .callout {
-    background: var(--panel); border: 1px solid var(--line);
-    border-left: 3px solid var(--warn);
-    border-radius: 0 8px 8px 0; padding: .9rem 1.1rem; margin: 0 0 1rem;
+    background: var(--surface2);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--orange);
+    border-radius: 0 6px 6px 0;
+    padding: .9rem 1.1rem;
+    margin: .85rem 0;
   }
   .callout p:last-child { margin-bottom: 0; }
+
   details {
-    background: var(--panel); border: 1px solid var(--line);
-    border-radius: 8px; padding: .75rem 1.1rem; margin-bottom: .6rem;
+    background: var(--surface2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: .75rem 1rem;
+    margin-bottom: .6rem;
   }
-  details[open] { padding-bottom: .25rem; }
-  summary { cursor: pointer; font-weight: 600; }
+  details:last-child { margin-bottom: 0; }
+  details[open] { padding-bottom: .85rem; }
+  summary { cursor: pointer; font-weight: 600; color: var(--text); }
+  details p { margin-top: .55rem; color: var(--muted); }
+  details p strong { color: var(--text); }
+
   footer {
-    margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid var(--line);
-    color: var(--muted); font-size: .875rem;
+    margin-top: 1.75rem;
+    padding-top: 1.1rem;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: .85rem;
+    line-height: 1.7;
   }
 </style>
 </head>
 <body>
 <main>
 
-  <h1>Flash hms-esp-apc</h1>
-  <p class="sub">
-    Puts firmware <strong>v__VERSION__</strong> onto an ESP32-S3 straight from this
-    page. Nothing to install and nothing to build. Plug the board in, pick it
-    below, and click the button.
-  </p>
+  <header class="hdr">
+    <svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="160 310 704 404" role="img" aria-label="GMG">
+      <defs>
+        <linearGradient id="g0" x1="0%" y1="100%" x2="100%" y2="0%"><stop offset="0%" stop-color="#0E3B75"/><stop offset="55%" stop-color="#1557B0"/><stop offset="100%" stop-color="#1E88FF"/></linearGradient>
+        <linearGradient id="g1" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#38B6FF"/><stop offset="100%" stop-color="#007BFF"/></linearGradient>
+        <linearGradient id="g2" x1="0%" y1="100%" x2="100%" y2="0%"><stop offset="0%" stop-color="#144D99"/><stop offset="100%" stop-color="#29A3FF"/></linearGradient>
+        <linearGradient id="g3" x1="0%" y1="50%" x2="100%" y2="50%"><stop offset="0%" stop-color="#007BFF"/><stop offset="55%" stop-color="#38B6FF"/><stop offset="100%" stop-color="#0095FF"/></linearGradient>
+        <linearGradient id="g4" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#103E7A"/><stop offset="100%" stop-color="#1B66C9"/></linearGradient>
+        <linearGradient id="g5" x1="0%" y1="100%" x2="100%" y2="0%"><stop offset="0%" stop-color="#1557B0"/><stop offset="65%" stop-color="#008CFF"/><stop offset="100%" stop-color="#38B6FF"/></linearGradient>
+        <linearGradient id="g6" x1="50%" y1="100%" x2="50%" y2="0%"><stop offset="0%" stop-color="#1660BD"/><stop offset="100%" stop-color="#38B6FF"/></linearGradient>
+        <linearGradient id="g7" x1="0%" y1="100%" x2="100%" y2="0%"><stop offset="0%" stop-color="#0E3B75"/><stop offset="65%" stop-color="#1557B0"/><stop offset="100%" stop-color="#1E7CE8"/></linearGradient>
+        <linearGradient id="g8" x1="0%" y1="100%" x2="100%" y2="0%"><stop offset="0%" stop-color="#FF6A00"/><stop offset="100%" stop-color="#FFA200"/></linearGradient>
+        <linearGradient id="g9" x1="50%" y1="0%" x2="50%" y2="100%"><stop offset="0%" stop-color="#FFA200"/><stop offset="100%" stop-color="#FF6A00"/></linearGradient>
+      </defs>
+      <polygon points="321,330 182,415 182,609 321,694 321,618 245,572 245,452 321,405" fill="url(#g0)"/>
+      <polygon points="321,330 353,350 353,415 321,405" fill="url(#g1)"/>
+      <polygon points="321,618 366,591 366,545 434,545 434,624 321,694" fill="url(#g2)"/>
+      <polygon points="290,545 334,486 366,486 434,535 434,545" fill="url(#g3)"/>
+      <g fill="none" stroke="#66CCFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="321,368 214,434 214,500"/><circle cx="214" cy="511" r="10"/>
+        <polyline points="214,552 214,588 321,654 398,606 398,545"/>
+      </g>
+      <polygon points="366,358 512,448 512,526 366,436" fill="url(#g4)"/>
+      <polygon points="512,448 702,330 766,369 512,526" fill="url(#g5)"/>
+      <polygon points="366,442 434,484 434,512 366,470" fill="url(#g8)"/>
+      <polygon points="452,512 512,549 572,512 572,566 512,603 452,566" fill="url(#g9)"/>
+      <g fill="none" stroke="#FF9500" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="402,422 512,490 679,386"/><circle cx="688" cy="380" r="10"/>
+      </g>
+      <polygon points="780,380 842,418 780,456 718,418" fill="url(#g8)"/>
+      <polygon points="590,495 658,453 658,658 590,616" fill="url(#g6)"/>
+      <g fill="none" stroke="#66CCFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="624" cy="545" r="10"/><polyline points="624,556 624,604 658,625"/>
+      </g>
+      <polygon points="736,486 842,486 842,609 702,694 671,675 671,591 702,610 778,564 778,545 692,545" fill="url(#g7)"/>
+      <g fill="none" stroke="#FF9500" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="722,514 810,514 810,588 767,614"/><circle cx="758" cy="620" r="10"/>
+      </g>
+    </svg>
+    <div class="hdr-txt">
+      <h1>Flash esp-apc</h1>
+      <div class="sub">
+        <span>Unified ESP32-S3 USB HID &rarr; MQTT UPS Bridge</span>
+        <span class="ver">v__VERSION__</span>
+      </div>
+    </div>
+  </header>
 
-  <h2>1. Which board is it?</h2>
-  <p>
-    The two builds differ in one thing: which pin the status LED is on. Pick the
-    wrong one and the board still works perfectly, its LED just stays dark.
-  </p>
-
-  <div class="boards">
-    <label class="board">
-      <input type="radio" name="board" value="n8r8" checked>
-      <span class="name">ESP32-S3-DevKitC-1</span>
-      <span class="detail">N8R8 module, two USB-C ports. LED on GPIO48.</span>
-    </label>
-    <label class="board">
-      <input type="radio" name="board" value="default">
-      <span class="name">ESP32-S3-Zero</span>
-      <span class="detail">Small single-port board. LED on GPIO21.</span>
-    </label>
-  </div>
-
-  <h2>2. Plug it in and flash</h2>
-
-  <div class="callout">
+  <section class="card">
+    <h2>1. Unified ESP32-S3 Firmware</h2>
     <p>
-      <strong>The DevKitC-1 has two USB-C ports. Flash through the one labelled
-      USB.</strong> That one goes through a separate bridge chip, so it keeps
-      working no matter what the firmware does. The other port is wired to the
-      ESP32-S3 itself, and this firmware claims it for the UPS a few seconds
-      after boot, so flashing through that one fails once the board has
-      booted.
+      One factory image (<code>esp-apc-__VERSION__-factory.bin</code>, flashed at <code>0x0</code>)
+      works across all supported <strong>ESP32-S3</strong> boards. It uses USB OTG
+      (<code>GPIO19</code> D- / <code>GPIO20</code> D+), builds a 4 MB A/B OTA layout with
+      <strong>automatic rollback</strong>, keeps PSRAM disabled for broad compatibility, and
+      defaults Status LED to <strong>GPIO48</strong> (configurable at runtime in the Web UI).
     </p>
-    <p>
-      If the board does not appear, or flashing fails to start, <strong>try the
-      other port</strong>. Some clones of this board have the two labels printed
-      the wrong way round. The browser's port list is the real answer: the
-      bridge shows up as <strong>WCH</strong> or <strong>Silicon Labs</strong>
-      and is the one you want, while <strong>Espressif</strong> is the port that
-      becomes the UPS connection.
+    <div class="boards">
+      <div class="board">
+        <span class="name">ESP32-S3 N16R8</span>
+        <span class="detail">16 MB Flash / 8 MB Octal PSRAM (protected), dual USB-C.</span>
+        <span class="badge">Default: GPIO48 WS2812</span>
+      </div>
+      <div class="board">
+        <span class="name">ESP32-S3 N8R8 / DevKitC-1</span>
+        <span class="detail">8 MB Flash / 8 MB Octal PSRAM, dual USB-C (v1.0 or v1.1).</span>
+        <span class="badge">Preset: GPIO48 (v1.0) / GPIO38 (v1.1)</span>
+      </div>
+      <div class="board">
+        <span class="name">ESP32-S3 SuperMini</span>
+        <span class="detail">Compact 4 MB board, single USB-C.</span>
+        <span class="badge">Default: GPIO48 WS2812</span>
+      </div>
+      <div class="board">
+        <span class="name">ESP32-S3-Zero</span>
+        <span class="detail">Compact 4 MB board, single USB-C.</span>
+        <span class="badge">Web UI Preset: GPIO21 WS2812</span>
+      </div>
+    </div>
+    <p style="margin-top:.85rem;color:var(--muted);font-size:.875rem">
+      After flashing, you can switch board presets or test a custom pin live with
+      <strong>Test LED (3s)</strong> in the Web UI (<code>/</code> &rarr; Status LED) — no reflash needed.
+      Note: <strong>ESP32-C3</strong> is not supported (it lacks a USB Host controller).
     </p>
-  </div>
+  </section>
 
-  <div class="flash">
-    <esp-web-install-button id="installer" manifest="firmware/manifest-n8r8.json">
-      <button class="primary" slot="activate">Connect and flash</button>
-      <p class="unsupported" slot="unsupported">
-        This browser cannot talk to serial devices. Open this page in
-        <strong>Chrome</strong> or <strong>Edge</strong> on a desktop or laptop.
-        Safari, Firefox and every mobile browser lack the Web Serial API.
+  <section class="card">
+    <h2>2. Connect &amp; Flash via USB</h2>
+    <div class="callout">
+      <p>
+        <strong>Dual USB-C boards (N16R8 / N8R8 / DevKitC-1):</strong> flash through the
+        UART bridge port (shows up in your browser as <strong>WCH</strong> or
+        <strong>Silicon Labs</strong>, usually labelled <code>USB</code> or <code>UART</code>).
+        The other port (<strong>Espressif</strong>, native USB OTG on <code>GPIO19</code>/<code>GPIO20</code>)
+        is claimed by the UPS host driver 10 seconds after boot.
       </p>
-      <p class="unsupported" slot="not-allowed">
-        This page has to be served over HTTPS to reach a serial port.
+      <p>
+        <strong>Single USB-C boards (SuperMini / S3-Zero):</strong> flash via USB first,
+        then move the cable to the UPS and power the board externally (5V + GND, routed to the
+        UPS USB cable).
       </p>
-    </esp-web-install-button>
-    <p class="flash-note">
-      Your browser will ask which serial port to use. Pick the one that appears
-      when you plug the board in. Flashing takes about a minute; leave the cable
-      alone until it says it is done.
+    </div>
+
+    <div class="flash">
+      <esp-web-install-button id="installer" manifest="firmware/manifest.json">
+        <button class="primary" slot="activate">Connect &amp; Flash Unified Firmware</button>
+        <p class="unsupported" slot="unsupported">
+          This browser does not support Web Serial. Open this page in desktop
+          <strong>Chrome</strong> or <strong>Microsoft Edge</strong>. Safari, Firefox, and mobile
+          browsers cannot access serial ports.
+        </p>
+        <p class="unsupported" slot="not-allowed">
+          This page must be served over <strong>HTTPS</strong> to access a serial port.
+        </p>
+      </esp-web-install-button>
+      <p class="flash-note">
+        Select your board's serial port in the browser prompt. Flashing
+        <code>esp-apc-__VERSION__-factory.bin</code> (bootloader + partition table + app)
+        takes roughly one minute — do not unplug the cable until complete.
+      </p>
+    </div>
+
+    <p style="color:var(--muted);font-size:.875rem">
+      Tick <strong>Erase device</strong> for a brand-new board or when migrating from non-A/B firmware.
+      Flashing the factory image from <code>0x0</code> resets NVS config; once installed, future upgrades
+      should use <code>esp-apc-__VERSION__-ota.bin</code> in the device Web UI (<code>/</code> &rarr; Firmware Update),
+      which preserves NVS settings and supports automatic rollback on boot failure.
     </p>
-  </div>
+  </section>
 
-  <p>
-    Choose <strong>Erase device</strong> if the board is new or has run other
-    firmware. Leave it unticked to keep an existing board's saved WiFi and MQTT
-    settings, which live in a separate flash area and survive a reflash.
-  </p>
-
-  <h2>3. Get it onto WiFi</h2>
-  <p>
-    The board waits 10 seconds after flashing, then creates its own open WiFi
-    network named <code>APC-XXXX</code>, where the last four characters come from
-    its hardware address.
-  </p>
-  <ol>
-    <li>On a phone or laptop, join the <code>APC-XXXX</code> network. There is no password.</li>
-    <li>A setup page should open on its own. If it does not, visit <code>http://192.168.4.1/</code></li>
-    <li>Pick your WiFi network, enter its password and your MQTT broker address, then save.</li>
-  </ol>
-  <p>
-    The board restarts, joins your network, and shows up in Home Assistant by
-    itself. Its own page then shows the live UPS readings.
-  </p>
-
-  <h2>4. Connect the UPS</h2>
-  <p>
-    Run a USB cable from the UPS to the board's <strong>other</strong> USB-C port,
-    the one you did not flash through. On a single-port board, flash first,
-    then move the cable to the UPS and power the board from elsewhere.
-  </p>
-
-  <h2>If something goes wrong</h2>
-
-  <details>
-    <summary>No port appears when I plug the board in</summary>
+  <section class="card">
+    <h2>3. Wi-Fi &amp; Home Assistant Setup</h2>
     <p>
-      Usually the cable. Plenty of USB-C cables carry power only, and a board
-      that lights up can still have no data connection. Try a different cable
-      first, then the other USB-C port.
+      After flashing, the board waits <strong>10 seconds</strong> (serial reflash window), then starts
+      an open Wi-Fi setup portal named <code>APC-XXXX</code> (from its MAC address):
     </p>
-  </details>
+    <ol>
+      <li>Join <code>APC-XXXX</code> from a phone or laptop (no password).</li>
+      <li>The captive portal opens automatically; if not, open <code>http://192.168.4.1/</code>.</li>
+      <li>Pick your Wi-Fi network from the scan list, enter your password and MQTT broker URL (optional), choose your <strong>Status LED</strong> board preset, and click <strong>Save &amp; Reboot</strong>.</li>
+    </ol>
+    <p>
+      The board joins your LAN, registers its 28 UPS sensors automatically in Home Assistant via
+      MQTT Auto-Discovery, and serves its live Web UI (<code>/</code> Config, <code>/status</code>
+      Metrics &amp; Logs, <code>/hid</code> Raw HID Diagnostics).
+    </p>
+  </section>
 
-  <details>
-    <summary>The port shows up, then vanishes a few seconds later</summary>
+  <section class="card">
+    <h2>4. Connect the UPS</h2>
     <p>
-      That is the firmware doing its job. On the ESP32-S3 the USB-Serial/JTAG
-      peripheral shares pins with USB host, so when the firmware starts the host
-      stack the serial port disappears. The 10 second boot delay exists to give
-      you a window to start a reflash.
+      Plug your APC UPS (HID Power Device Class <code>0x84</code>) into the ESP32-S3 native USB OTG
+      port (<code>GPIO19</code> D- / <code>GPIO20</code> D+). Because the APC UPS USB interface is a
+      <strong>5V sink</strong> and supplies no power, keep the ESP32-S3 powered at <strong>5V</strong>
+      and ensure <code>5V</code> and <code>GND</code> reach the UPS USB connector.
     </p>
-    <p>
-      To get a port that stays up indefinitely, hold <kbd>BOOT</kbd>, tap
-      <kbd>RESET</kbd>, then release <kbd>BOOT</kbd>. That enters download mode.
-      Flash from this page as normal.
-    </p>
-  </details>
+  </section>
 
-  <details>
-    <summary>Flashing fails partway through</summary>
-    <p>
-      Close anything else holding the port (Arduino IDE, a serial monitor, a
-      previous tab of this page) and try again. A failed flash cannot brick the
-      board; the ROM bootloader is in silicon and <kbd>BOOT</kbd> + <kbd>RESET</kbd>
-      always gets you back to download mode.
-    </p>
-  </details>
+  <section class="card">
+    <h2>Troubleshooting</h2>
 
-  <details>
-    <summary>It flashed, but the LED never lights up</summary>
-    <p>
-      Almost certainly the wrong board profile. Go back to step 1, pick the
-      other one, and flash again. Nothing else differs between the two images,
-      so the board was working the whole time.
-    </p>
-  </details>
+    <details>
+      <summary>No serial port appears when plugging in the board</summary>
+      <p>
+        Many USB-C cables are charge-only. Try a known-good data cable, and on dual USB-C boards
+        verify you plugged into the UART bridge port (WCH/CH343 or Silicon Labs CP210x), not the
+        native OTG port.
+      </p>
+    </details>
 
-  <details>
-    <summary>I would rather build it myself</summary>
-    <p>
-      Everything this page does is in the repository. See
-      <a href="https://github.com/hms-homelab/hms-esp-apc#build-and-flash">Build
-      and flash</a> for the ESP-IDF route, or run
-      <code>scripts/flash-mac.command</code> on a Mac to build and flash in one
-      step.
-    </p>
-  </details>
+    <details>
+      <summary>The port appears, then disappears after 10 seconds</summary>
+      <p>
+        On native USB-C boards, <code>GPIO19</code>/<code>GPIO20</code> switches from USB-Serial/JTAG
+        to USB Host after the 10s boot delay. To keep the board in ROM download mode indefinitely,
+        hold <strong>BOOT</strong>, tap <strong>RESET</strong>, then release <strong>BOOT</strong>.
+      </p>
+    </details>
+
+    <details>
+      <summary>It flashed, but the status LED stays dark or shows the wrong color</summary>
+      <p>
+        Open the device Web UI at <code>/</code>, scroll to <strong>Status LED</strong>, pick the preset
+        for your board (e.g., <code>GPIO 38</code> for DevKitC v1.1 or <code>GPIO 21</code> for S3-Zero),
+        and click <strong>Test LED (3s)</strong> before saving. No reflash is needed.
+      </p>
+    </details>
+
+    <details>
+      <summary>Flashing stops or fails partway through</summary>
+      <p>
+        Close any serial monitor, PlatformIO, or Arduino IDE holding the COM/tty port and retry.
+        The ESP32-S3 ROM bootloader cannot be bricked — <strong>BOOT</strong> + <strong>RESET</strong>
+        always recovers download mode.
+      </p>
+    </details>
+
+    <details>
+      <summary>I prefer building or flashing from source</summary>
+      <p>
+        See <a href="https://github.com/gmg-design/esp-apc#building-from-source">Building from Source</a>
+        in the repository for ESP-IDF v5.3.4 build instructions, or run
+        <code>esptool.py --chip esp32s3 -b 460800 write_flash 0x0 esp-apc-__VERSION__-factory.bin</code>.
+      </p>
+    </details>
+  </section>
 
   <footer>
     <p>
-      hms-esp-apc v__VERSION__ &middot;
-      <a href="https://github.com/hms-homelab/hms-esp-apc">source</a> &middot;
-      <a href="https://github.com/hms-homelab/hms-esp-apc/releases/tag/v__VERSION__">release notes</a>
-      &middot; MIT
+      <strong>esp-apc v__VERSION__</strong> &middot;
+      <a href="https://github.com/gmg-design/esp-apc">GitHub Repository</a> &middot;
+      <a href="https://github.com/gmg-design/esp-apc/releases/tag/v__VERSION__">Release Notes</a> &middot;
+      MIT License &middot; Forked from
+      <a href="https://github.com/hms-homelab/hms-esp-apc">hms-homelab/hms-esp-apc</a>
+      (Copyright (c) 2025 hms-homelab)
     </p>
     <p>
-      Flashing runs entirely in your browser, using
-      <a href="https://esphome.github.io/esp-web-tools/">ESP Web Tools</a>. No
-      firmware, serial data or credentials reach any server.
+      Flashing runs locally in your browser via
+      <a href="https://esphome.github.io/esp-web-tools/">ESP Web Tools</a>.
+      No firmware binaries, serial traffic, or Wi-Fi credentials are sent to any server.
     </p>
   </footer>
 
 </main>
 
 <script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
-<script>
-  // The install button reads its manifest attribute when it is clicked, so
-  // swapping the attribute in place is enough, with no need to rebuild the element.
-  const installer = document.getElementById('installer');
-  for (const radio of document.querySelectorAll('input[name="board"]')) {
-    radio.addEventListener('change', () => {
-      installer.manifest = `firmware/manifest-${radio.value}.json`;
-      installer.setAttribute('manifest', `firmware/manifest-${radio.value}.json`);
-    });
-  }
-</script>
 </body>
 </html>

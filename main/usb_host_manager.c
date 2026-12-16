@@ -66,6 +66,7 @@
 #include "ups_map.h"
 #include "hid_debug.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -95,6 +96,10 @@ static const char *TAG = "usb_host";
 // USB class code for HID. Interface class, not device class: UPSes report
 // class 0 at device level and 3 on the interface.
 #define USB_CLASS_HID 0x03
+
+#ifndef CONFIG_UPS_POLL_INTERVAL_MS
+#define CONFIG_UPS_POLL_INTERVAL_MS 5000
+#endif
 
 //══════════════════════════════════════════════════════════════════════════════
 // USB HOST STATE TRACKING
@@ -782,6 +787,7 @@ void usb_host_task(void *arg)
     const int MAX_ERRORS = 10;
     int loop_count = 0;
     int poll_cycle = 0;
+    int64_t last_poll_us = 0;
 
     // Report IDs to actively poll (verified from NUT explore output)
     // These are Feature Reports that MUST be polled, NOT sent via interrupt
@@ -967,9 +973,13 @@ void usb_host_task(void *arg)
                 generic_decode(report_id, report_buffer, report_len, HID_PDC_INPUT);
             }
 
-            // Poll on first cycle after enumeration and then every 20 loops
-            if (ups_connected && ups_device != NULL && (need_initial_poll || (loop_count % 20 == 0))) {
+            // Poll immediately after enumeration, then every CONFIG_UPS_POLL_INTERVAL_MS
+            int64_t now_us = esp_timer_get_time();
+            if (ups_connected && ups_device != NULL &&
+                (need_initial_poll ||
+                 (now_us - last_poll_us) >= (int64_t)CONFIG_UPS_POLL_INTERVAL_MS * 1000LL)) {
                 need_initial_poll = false;
+                last_poll_us = now_us;
                 /* Prefer the list derived from this device's own descriptor.
                  * The hardcoded APC list stays as a fallback for the case where
                  * the descriptor could not be read or parsed, so a device that

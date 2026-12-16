@@ -5,9 +5,12 @@
 #include "ups_map.h"
 #include "usb_host_manager.h"
 #include "wifi_manager.h"
+#include "mqtt_manager.h"
 #include "led_status.h"
+#include "web_theme.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_system.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -19,6 +22,7 @@
 #include "freertos/semphr.h"
 #include <ctype.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -77,7 +81,7 @@ static int capture_vprintf(const char *fmt, va_list args)
 
 /* ═══════════════ URL Decode / Form Parse ═══════════════ */
 
-static void url_decode(char *dst, const char *src, size_t dst_size)
+static void url_decode_n(char *dst, const char *src, size_t src_len, size_t dst_size)
 {
     if (dst == NULL || dst_size == 0) return;
     if (src == NULL) {
@@ -85,19 +89,20 @@ static void url_decode(char *dst, const char *src, size_t dst_size)
         return;
     }
 
-    size_t di = 0;
-    while (*src && di < dst_size - 1) {
-        if (*src == '+') {
+    size_t si = 0, di = 0;
+    while (si < src_len && di < dst_size - 1) {
+        if (src[si] == '+') {
             dst[di++] = ' ';
-            src++;
-        } else if (*src == '%' &&
-                   isxdigit((unsigned char)src[1]) &&
-                   isxdigit((unsigned char)src[2])) {
-            char hex[3] = { src[1], src[2], 0 };
+            si++;
+        } else if (src[si] == '%' &&
+                   si + 2 < src_len &&
+                   isxdigit((unsigned char)src[si + 1]) &&
+                   isxdigit((unsigned char)src[si + 2])) {
+            char hex[3] = { src[si + 1], src[si + 2], 0 };
             dst[di++] = (char)strtol(hex, NULL, 16);
-            src += 3;
+            si += 3;
         } else {
-            dst[di++] = *src++;
+            dst[di++] = src[si++];
         }
     }
     dst[di] = '\0';
@@ -123,11 +128,7 @@ static bool get_form_value(const char *body, const char *key, char *value, size_
     const char *end = strchr(start, '&');
     size_t len = end ? (size_t)(end - start) : strlen(start);
 
-    char encoded[256];
-    if (len >= sizeof(encoded)) len = sizeof(encoded) - 1;
-    memcpy(encoded, start, len);
-    encoded[len] = '\0';
-    url_decode(value, encoded, value_size);
+    url_decode_n(value, start, len, value_size);
     return true;
 }
 
@@ -156,6 +157,55 @@ static void sanitize_name(char *dst, const char *src, size_t dst_size)
     dst[di] = '\0';
 }
 
+static void trim_whitespace(char *s)
+{
+    if (s == NULL) return;
+    char *start = s;
+    while (*start && isspace((unsigned char)*start)) start++;
+    size_t len = strlen(start);
+    if (start != s) memmove(s, start, len + 1);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) {
+        s[--len] = '\0';
+    }
+}
+
+static bool is_blank(const char *s)
+{
+    if (s == NULL) return true;
+    for (; *s; s++) {
+        if (!isspace((unsigned char)*s)) return false;
+    }
+    return true;
+}
+
+static bool mqtt_url_is_valid(const char *url)
+{
+    if (url == NULL || url[0] == '\0') return true;
+    const char *prefixes[] = { "mqtt://", "mqtts://", "ws://", "wss://" };
+    size_t prefix_len = 0;
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t plen = strlen(prefixes[i]);
+        if (strncmp(url, prefixes[i], plen) == 0) {
+            prefix_len = plen;
+            break;
+        }
+    }
+    if (prefix_len == 0 || url[prefix_len] == '\0') return false;
+    for (const char *p = url; *p; p++) {
+        if (isspace((unsigned char)*p)) return false;
+    }
+    return true;
+}
+
+static bool ota_pending_verify(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    return (running != NULL &&
+            esp_ota_get_state_partition(running, &state) == ESP_OK &&
+            state == ESP_OTA_IMG_PENDING_VERIFY);
+}
+
 /* ═══════════════ Config Load / Save (NVS) ═══════════════ */
 
 esp_err_t config_load(app_config_t *config)
@@ -167,6 +217,9 @@ esp_err_t config_load(app_config_t *config)
     strlcpy(config->mqtt_user, CONFIG_MQTT_USERNAME,     sizeof(config->mqtt_user));
     strlcpy(config->mqtt_pass, CONFIG_MQTT_PASSWORD,     sizeof(config->mqtt_pass));
     config->publish_interval_ms = CONFIG_MQTT_PUBLISH_INTERVAL_MS;
+    if (config->publish_interval_ms < 5000 || config->publish_interval_ms > 300000) {
+        config->publish_interval_ms = 60000;
+    }
     config->device_slug[0] = '\0';   /* blank => MAC-derived id */
     config->device_name[0] = '\0';   /* blank => "APC UPS (MAC)" */
 #ifdef CONFIG_STATUS_LED_ENABLED
@@ -188,22 +241,30 @@ esp_err_t config_load(app_config_t *config)
     config->led_ws2812 = true;
     config->led_active_low = false;
 #endif
-    config->provisioned = false;
+#ifdef CONFIG_WIFI_PS_NONE
+    config->wifi_ps_none = true;
+#else
+    config->wifi_ps_none = false;
+#endif
+    config->provisioned = (config->wifi_ssid[0] != '\0');
 
     /* Override from NVS if previously saved */
     nvs_handle_t nvs;
     if (nvs_open("config", NVS_READONLY, &nvs) == ESP_OK) {
         size_t len;
         len = sizeof(config->wifi_ssid);
-        if (nvs_get_str(nvs, "wifi_ssid", config->wifi_ssid, &len) == ESP_OK &&
-            config->wifi_ssid[0] != '\0') {
-            config->provisioned = true;   /* a real SSID was saved at some point */
+        if (nvs_get_str(nvs, "wifi_ssid", config->wifi_ssid, &len) == ESP_OK) {
+            config->provisioned = (config->wifi_ssid[0] != '\0');
         }
         len = sizeof(config->wifi_pass);  nvs_get_str(nvs, "wifi_pass", config->wifi_pass, &len);
         len = sizeof(config->mqtt_url);   nvs_get_str(nvs, "mqtt_url",  config->mqtt_url,  &len);
         len = sizeof(config->mqtt_user);  nvs_get_str(nvs, "mqtt_user", config->mqtt_user, &len);
         len = sizeof(config->mqtt_pass);  nvs_get_str(nvs, "mqtt_pass", config->mqtt_pass, &len);
-        nvs_get_u32(nvs, "pub_interval", &config->publish_interval_ms);
+        uint32_t interval_ms = 0;
+        if (nvs_get_u32(nvs, "pub_interval", &interval_ms) == ESP_OK &&
+            interval_ms >= 5000 && interval_ms <= 300000) {
+            config->publish_interval_ms = interval_ms;
+        }
         len = sizeof(config->device_slug); nvs_get_str(nvs, "dev_slug", config->device_slug, &len);
         len = sizeof(config->device_name); nvs_get_str(nvs, "dev_name", config->device_name, &len);
 
@@ -214,6 +275,7 @@ esp_err_t config_load(app_config_t *config)
         }
         if (nvs_get_u8(nvs, "led_ws", &u8v) == ESP_OK) config->led_ws2812 = (u8v != 0);
         if (nvs_get_u8(nvs, "led_actlow", &u8v) == ESP_OK) config->led_active_low = (u8v != 0);
+        if (nvs_get_u8(nvs, "wifi_ps_none", &u8v) == ESP_OK) config->wifi_ps_none = (u8v != 0);
 
         nvs_close(nvs);
         ESP_LOGI(TAG, "Config loaded from NVS (overrides applied)");
@@ -230,20 +292,21 @@ static esp_err_t config_save(const app_config_t *config)
     esp_err_t err = nvs_open("config", NVS_READWRITE, &nvs);
     if (err != ESP_OK) return err;
 
-    nvs_set_str(nvs, "wifi_ssid", config->wifi_ssid);
-    nvs_set_str(nvs, "wifi_pass", config->wifi_pass);
-    nvs_set_str(nvs, "mqtt_url",  config->mqtt_url);
-    nvs_set_str(nvs, "mqtt_user", config->mqtt_user);
-    nvs_set_str(nvs, "mqtt_pass", config->mqtt_pass);
-    nvs_set_u32(nvs, "pub_interval", config->publish_interval_ms);
-    nvs_set_str(nvs, "dev_slug", config->device_slug);
-    nvs_set_str(nvs, "dev_name", config->device_name);
-    nvs_set_u8(nvs, "led_en",     config->led_enabled ? 1 : 0);
-    nvs_set_u8(nvs, "led_gpio",   (uint8_t)config->led_gpio);
-    nvs_set_u8(nvs, "led_ws",     config->led_ws2812 ? 1 : 0);
-    nvs_set_u8(nvs, "led_actlow", config->led_active_low ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "wifi_ssid", config->wifi_ssid);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "wifi_pass", config->wifi_pass);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "mqtt_url",  config->mqtt_url);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "mqtt_user", config->mqtt_user);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "mqtt_pass", config->mqtt_pass);
+    if (err == ESP_OK) err = nvs_set_u32(nvs, "pub_interval", config->publish_interval_ms);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "dev_slug", config->device_slug);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "dev_name", config->device_name);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "led_en",     config->led_enabled ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "led_gpio",   (uint8_t)config->led_gpio);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "led_ws",     config->led_ws2812 ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "led_actlow", config->led_active_low ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "wifi_ps_none", config->wifi_ps_none ? 1 : 0);
 
-    err = nvs_commit(nvs);
+    if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
     return err;
 }
@@ -252,79 +315,141 @@ static esp_err_t config_save(const app_config_t *config)
 
 static void html_escape(char *dst, const char *src, size_t dst_size)
 {
+    if (dst == NULL || dst_size == 0) return;
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+
     size_t di = 0;
-    while (*src && di < dst_size - 6) {
+    for (; *src; src++) {
+        const char *rep = NULL;
+        size_t rlen = 0;
         switch (*src) {
-            case '<':  di += snprintf(dst + di, dst_size - di, "&lt;");   break;
-            case '>':  di += snprintf(dst + di, dst_size - di, "&gt;");   break;
-            case '&':  di += snprintf(dst + di, dst_size - di, "&amp;");  break;
-            case '"':  di += snprintf(dst + di, dst_size - di, "&quot;"); break;
-            default:   dst[di++] = *src;
+            case '<':  rep = "&lt;";   rlen = 4; break;
+            case '>':  rep = "&gt;";   rlen = 4; break;
+            case '&':  rep = "&amp;";  rlen = 5; break;
+            case '"':  rep = "&quot;"; rlen = 6; break;
+            case '\'': rep = "&#39;";  rlen = 5; break;
+            default:
+                if (di + 1 >= dst_size) {
+                    dst[di] = '\0';
+                    return;
+                }
+                dst[di++] = *src;
+                continue;
         }
-        src++;
+        if (di + rlen >= dst_size) break;
+        memcpy(dst + di, rep, rlen);
+        di += rlen;
     }
     dst[di] = '\0';
 }
 
-static const char *PAGE_STYLE =
-    "body{font-family:sans-serif;max-width:700px;margin:0 auto;padding:20px;background:#1a1a2e;color:#e0e0e0}"
-    "h1{color:#4db8ff;text-align:center}h2{color:#a0a0c0;border-bottom:1px solid #333;padding-bottom:5px}"
-    "input,select{width:100%;padding:8px;margin:5px 0 15px;box-sizing:border-box;"
-        "background:#16213e;color:#e0e0e0;border:1px solid #333;border-radius:4px}"
-    "label{font-weight:bold;color:#a0a0c0}"
-    "button{background:#0f3460;color:white;padding:12px 24px;border:none;border-radius:4px;"
-        "cursor:pointer;width:100%;font-size:16px}"
-    "button:hover{background:#1a508b}"
-    ".card{background:#16213e;padding:15px;border-radius:8px;margin:15px 0}"
-    "table{width:100%;border-collapse:collapse}"
-    "td,th{padding:6px 10px;text-align:left;border-bottom:1px solid #333}"
-    "th{color:#a0a0c0;width:40%}.val{color:#4db8ff;font-weight:bold}"
-    "pre{background:#0d1117;color:#c9d1d9;padding:12px;border-radius:6px;"
-        "overflow-x:auto;font-size:12px;max-height:500px;overflow-y:auto;line-height:1.4}"
-    "a{color:#4db8ff;text-decoration:none}a:hover{text-decoration:underline}"
-    ".nav{text-align:center;margin:10px 0}"
-    ".online{color:#4caf50}.offline{color:#f44336}";
-
-static const char *PAGE_NAV =
-    "<div class='nav'><a href='/'>Config</a> | <a href='/status'>Status &amp; Logs</a> | "
-    "<a href='/hid'>Raw HID</a></div>";
-
 /* ═══════════════ GET / — Config Page ═══════════════ */
 
-static void send_page_header(httpd_req_t *req, const char *title, bool auto_refresh)
+static void set_no_cache(httpd_req_t *req)
 {
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+}
+
+static void send_page_header(httpd_req_t *req, const char *title, const char *active_path, bool auto_refresh)
+{
+    char nav[384];
     httpd_resp_sendstr_chunk(req,
-        "<!DOCTYPE html><html><head>"
+        "<!DOCTYPE html><html lang='en'><head>"
         "<meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>");
     if (auto_refresh) {
         httpd_resp_sendstr_chunk(req, "<meta http-equiv='refresh' content='5'>");
     }
+    httpd_resp_sendstr_chunk(req, GMG_FAVICON_LINK);
     httpd_resp_sendstr_chunk(req, "<title>");
     httpd_resp_sendstr_chunk(req, title);
     httpd_resp_sendstr_chunk(req, "</title><style>");
-    httpd_resp_sendstr_chunk(req, PAGE_STYLE);
-    httpd_resp_sendstr_chunk(req, "</style></head><body><h1>");
+    httpd_resp_sendstr_chunk(req, GMG_PAGE_STYLE);
+    httpd_resp_sendstr_chunk(req, "</style></head><body><div class='hdr'>");
+    httpd_resp_sendstr_chunk(req, GMG_LOGO_DARK_SVG);
+    httpd_resp_sendstr_chunk(req, "<div class='hdr-txt'><h1>");
     httpd_resp_sendstr_chunk(req, title);
-    httpd_resp_sendstr_chunk(req, "</h1>");
-    httpd_resp_sendstr_chunk(req, PAGE_NAV);
+    httpd_resp_sendstr_chunk(req,
+        "</h1><div class='sub'><span>ESP32-S3 USB HID &rarr; MQTT</span>"
+        "<span class='ver'>v" HMS_ESP_APC_VERSION "</span></div></div></div>");
+
+    bool is_cfg  = (active_path != NULL && strcmp(active_path, "/") == 0);
+    bool is_stat = (active_path != NULL && strcmp(active_path, "/status") == 0);
+    snprintf(nav, sizeof(nav),
+        "<div class='nav'>"
+        "<a href='/'%s>Config</a>"
+        "<a href='/status'%s>Status &amp; Logs</a>"
+        "<a href='/hid'>Raw HID</a>"
+        "</div>",
+        is_cfg  ? " class='active'" : "",
+        is_stat ? " class='active'" : "");
+    httpd_resp_sendstr_chunk(req, nav);
 }
 
 static esp_err_t root_handler(httpd_req_t *req)
 {
+    set_no_cache(req);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    char buf[512];
+    char buf[1536];
 
-    send_page_header(req, "APC UPS Bridge", false);
+    send_page_header(req, "APC UPS Bridge", "/", false);
 
-    char ssid_esc[128], url_esc[256], user_esc[128], slug_esc[64], name_esc[128];
-    html_escape(ssid_esc, current_config->wifi_ssid, sizeof(ssid_esc));
-    html_escape(url_esc,  current_config->mqtt_url,  sizeof(url_esc));
-    html_escape(user_esc, current_config->mqtt_user,  sizeof(user_esc));
-    html_escape(slug_esc, current_config->device_slug, sizeof(slug_esc));
-    html_escape(name_esc, current_config->device_name, sizeof(name_esc));
+    /* Live status strip */
+    httpd_resp_sendstr_chunk(req, "<div class='strip'>");
+    {
+        char ip_str[20] = {0};
+        if (wifi_portal_active()) {
+            char portal_esc[64];
+            html_escape(portal_esc, wifi_portal_ssid(), sizeof(portal_esc));
+            snprintf(buf, sizeof(buf),
+                "<span class='pill'><span class='dot warn'></span>"
+                "Setup Portal &middot; <code>%s</code> (" PORTAL_IP_STR ")</span>",
+                portal_esc);
+        } else if (wifi_get_ip_str(ip_str, sizeof(ip_str))) {
+            snprintf(buf, sizeof(buf),
+                "<span class='pill'><span class='dot ok'></span>"
+                "WiFi &middot; <code>%s</code></span>",
+                ip_str);
+        } else {
+            snprintf(buf, sizeof(buf),
+                "<span class='pill'><span class='dot err'></span>WiFi Disconnected</span>");
+        }
+        httpd_resp_sendstr_chunk(req, buf);
 
-    httpd_resp_sendstr_chunk(req, "<form method='POST' action='/save'>");
+        if (current_config->mqtt_url[0] == '\0') {
+            httpd_resp_sendstr_chunk(req,
+                "<span class='pill'><span class='dot dim'></span>MQTT Disabled</span>");
+        } else if (mqtt_is_connected()) {
+            httpd_resp_sendstr_chunk(req,
+                "<span class='pill'><span class='dot ok'></span>MQTT Connected</span>");
+        } else {
+            httpd_resp_sendstr_chunk(req,
+                "<span class='pill'><span class='dot err'></span>MQTT Disconnected</span>");
+        }
+
+        if (usb_ups_is_connected()) {
+            httpd_resp_sendstr_chunk(req,
+                "<span class='pill'><span class='dot ok'></span>UPS Connected</span>");
+        } else {
+            httpd_resp_sendstr_chunk(req,
+                "<span class='pill'><span class='dot err'></span>UPS Disconnected</span>");
+        }
+    }
+    httpd_resp_sendstr_chunk(req, "</div>");
+
+    if (ota_pending_verify()) {
+        httpd_resp_sendstr_chunk(req,
+            "<div class='card alert-warn'>"
+            "<h2 style='color:var(--orange2)'>OTA Verification Pending</h2>"
+            "<p>New firmware just booted and is waiting ~15s to confirm health. "
+            "Saving or flashing now is blocked to prevent an automatic rollback; "
+            "reload this page in a few seconds.</p></div>");
+    }
+
+    httpd_resp_sendstr_chunk(req, "<form id='cfg_form' method='POST' action='/save'>");
 
     /* WiFi goes first: on a fresh board this is the only card that matters, and
        on the phone-sized portal anything below it needs scrolling to reach.
@@ -332,112 +457,221 @@ static esp_err_t root_handler(httpd_req_t *req)
        Stored passwords are never sent back to the browser: this page is
        unauthenticated, so anything rendered here is readable by anyone on the
        LAN. A blank field on save means "keep the stored one" (see save_handler). */
-    char wifibuf[1024];   /* its own buffer: the scan controls put this card well
-                             past the 512 the other cards share */
-    snprintf(wifibuf, sizeof(wifibuf),
-        "<div class='card'><h2>WiFi</h2>"
-        "<label>Network</label>"
-        "<select id='ssid_sel'><option value=''>Scanning...</option></select>"
-        "<input type='text' id='ssid_manual' placeholder='Network name' "
-            "style='display:none' autocapitalize='off' autocorrect='off'>"
-        "<input type='hidden' name='wifi_ssid' id='ssid_hidden' value='%s'>"
-        "<label>Password</label>"
-        "<input name='wifi_pass' type='password' placeholder='%s' autocomplete='new-password'>"
-        "<label style='font-weight:normal'>"
-        "<input type='checkbox' name='wifi_pass_clear' value='1' style='width:auto'> "
-        "Clear the saved password</label>"
-        "</div>",
-        ssid_esc,
-        current_config->wifi_pass[0] ? "unchanged, type to replace" : "(none set)");
-    httpd_resp_sendstr_chunk(req, wifibuf);
+    const bool is_portal = wifi_portal_active();
+    {
+        char ssid_esc[256];
+        html_escape(ssid_esc, current_config->wifi_ssid, sizeof(ssid_esc));
 
-    /* The list arrives on page load — /scan is a cached read, so there is nothing
-       to wait for and nothing for the user to press. The strongest network is
-       first out of the driver and so ends up preselected, unless this board
-       already has a saved SSID that is in range, which wins instead: otherwise
-       simply opening this page and saving would move a configured board onto
-       whichever neighbour happens to be loudest.
+        httpd_resp_sendstr_chunk(req, "<div class='card'><h2>WiFi</h2>");
+        if (is_portal) {
+            snprintf(buf, sizeof(buf),
+                "<label for='ssid_sel'>Network (SSID)</label>"
+                "<select id='ssid_sel'><option value=''>Loading scan...</option></select>"
+                "<input type='text' id='ssid_manual' maxlength='32' placeholder='Network name' "
+                    "style='display:none;margin-top:8px' autocapitalize='off' autocorrect='off' spellcheck='false'>"
+                "<input type='hidden' name='wifi_ssid' id='ssid_hidden' value='%s'>",
+                ssid_esc);
+        } else {
+            snprintf(buf, sizeof(buf),
+                "<label for='ssid_manual'>Network (SSID)</label>"
+                "<div class='row'>"
+                    "<div style='flex:1;min-width:0'>"
+                        "<select id='ssid_sel' style='display:none'></select>"
+                        "<input type='text' id='ssid_manual' maxlength='32' placeholder='Network name' "
+                            "value='%s' autocapitalize='off' autocorrect='off' spellcheck='false'>"
+                    "</div>"
+                    "<button type='button' id='btn_scan' class='btn-sec btn-sm' onclick='scanSta()'>Scan</button>"
+                "</div>"
+                "<input type='hidden' name='wifi_ssid' id='ssid_hidden' value='%s'>",
+                ssid_esc, ssid_esc);
+        }
+        httpd_resp_sendstr_chunk(req, buf);
 
+        snprintf(buf, sizeof(buf),
+            "<label for='wifi_pass'>Password</label>"
+            "<div class='row'>"
+                "<input id='wifi_pass' name='wifi_pass' type='password' maxlength='63' "
+                    "placeholder='%s' autocomplete='new-password'>"
+                "<button type='button' class='btn-sec btn-sm' onclick=\"togglePass('wifi_pass',this)\">Show</button>"
+            "</div>",
+            current_config->wifi_pass[0] ? "unchanged, type to replace" : "(none set)");
+        httpd_resp_sendstr_chunk(req, buf);
+
+        if (current_config->wifi_pass[0] != '\0') {
+            httpd_resp_sendstr_chunk(req,
+                "<label class='chk'>"
+                "<input type='checkbox' id='wifi_pass_clear' name='wifi_pass_clear' value='1'> "
+                "Clear the saved password</label>");
+        }
+        httpd_resp_sendstr_chunk(req, "</div>");
+    }
+
+    /* In portal mode, /scan returns the pre-AP cache immediately without touching
+       the radio. In STA mode, scanning only happens when the user clicks Scan.
        Options are built with createElement + textContent, never innerHTML — an
        SSID is whatever a stranger nearby chose to broadcast. */
+    snprintf(buf, sizeof(buf),
+        "<script>var isPortal=%s;", is_portal ? "true" : "false");
+    httpd_resp_sendstr_chunk(req, buf);
     httpd_resp_sendstr_chunk(req,
-        "<script>"
         "var sel=document.getElementById('ssid_sel'),"
         "man=document.getElementById('ssid_manual'),"
-        "hid=document.getElementById('ssid_hidden');"
-        "function showManual(v){man.style.display='block';if(v)man.value=v;}"
-        "sel.onchange=function(){"
-        "if(this.value==='__other__')showManual('');"
-        "else{man.style.display='none';man.value='';}};"
-        "document.forms[0].addEventListener('submit',function(){"
-        "hid.value=(sel.value==='__other__')?man.value:sel.value;});"
-        "fetch('/scan').then(function(r){return r.json();}).then(function(d){"
-        "sel.innerHTML='';"
+        "hid=document.getElementById('ssid_hidden'),"
+        "scanDone=false,usingList=false;"
+        "function showManual(v){"
+        "man.style.display='block';"
+        "man.style.marginTop=(sel.style.display==='none')?'0':'8px';"
+        "man.required=true;if(v!==undefined)man.value=v;}"
+        "function hideManual(){man.style.display='none';man.required=false;man.value='';}"
+        "function fillSel(d){"
+        "sel.innerHTML='';var names=[];"
         "d.forEach(function(n){"
-        "var o=document.createElement('option');o.value=n;o.textContent=n;sel.appendChild(o);});"
-        "var oo=document.createElement('option');"
-        "oo.value='__other__';oo.textContent='Other network...';sel.appendChild(oo);"
-        "if(!d.length){sel.value='__other__';showManual(hid.value);return;}"
-        "sel.selectedIndex=0;"
-        "if(hid.value&&d.indexOf(hid.value)>=0)sel.value=hid.value;"
+        "var s=(typeof n==='string')?n:n.s;if(!s)return;"
+        "names.push(s);var lbl=s;"
+        "if(typeof n==='object'&&n){"
+        "if(typeof n.r==='number')lbl+=' ('+n.r+' dBm)';"
+        "lbl+=n.o?' [open]':' [secured]';}"
+        "var o=document.createElement('option');o.value=s;o.textContent=lbl;sel.appendChild(o);});"
+        "var oo=document.createElement('option');oo.value='__other__';oo.textContent='Other network...';sel.appendChild(oo);"
+        "return names;}"
+        "sel.onchange=function(){if(this.value==='__other__')showManual('');else hideManual();};"
+        "document.getElementById('cfg_form').addEventListener('submit',function(e){"
+        "if(isPortal){if(scanDone)hid.value=(sel.value==='__other__')?man.value:sel.value;}"
+        "else{hid.value=(usingList&&sel.value!=='__other__')?sel.value:man.value;}"
+        "if(!hid.value||!hid.value.trim()){"
+        "e.preventDefault();alert('Please select or enter a WiFi network name (SSID).');"
+        "if(isPortal&&!scanDone)sel.focus();"
+        "else if((isPortal||usingList)&&sel.value!=='__other__')sel.focus();"
+        "else man.focus();}});"
+        "function scanSta(){"
+        "var b=document.getElementById('btn_scan'),"
+        "cur=usingList?(sel.value==='__other__'?man.value:sel.value):man.value;"
+        "b.disabled=true;b.textContent='Scanning...';"
+        "fetch('/scan?refresh=1').then(function(r){return r.json();}).then(function(d){"
+        "var names=fillSel(d);sel.style.display='block';usingList=true;"
+        "if(!names.length){sel.value='__other__';showManual(cur);}"
+        "else if(cur&&names.indexOf(cur)>=0){sel.value=cur;hideManual();}"
+        "else if(cur){sel.value='__other__';showManual(cur);}"
+        "else{sel.selectedIndex=0;hideManual();}"
+        "b.disabled=false;b.textContent='Scan';"
+        "}).catch(function(){b.disabled=false;b.textContent='Scan';alert('WiFi scan failed.');});}"
+        "if(isPortal){"
+        "fetch('/scan').then(function(r){return r.json();}).then(function(d){"
+        "var names=fillSel(d);scanDone=true;"
+        "if(!names.length){sel.value='__other__';showManual(hid.value);return;}"
+        "sel.selectedIndex=0;hideManual();"
+        "if(hid.value&&names.indexOf(hid.value)>=0){sel.value=hid.value;hideManual();}"
         "else if(hid.value){sel.value='__other__';showManual(hid.value);}"
-        "}).catch(function(){sel.innerHTML='';"
-        "var oo=document.createElement('option');"
-        "oo.value='__other__';oo.textContent='Other network...';sel.appendChild(oo);"
-        "sel.value='__other__';showManual(hid.value);});"
+        "}).catch(function(){fillSel([]);scanDone=true;sel.value='__other__';showManual(hid.value);});"
+        "}else{man.required=true;}"
         "</script>");
 
-    /* MQTT */
-    httpd_resp_sendstr_chunk(req, "<div class='card'><h2>MQTT</h2>");
-    snprintf(buf, sizeof(buf),
-        "<label>Broker URL</label><input name='mqtt_url' value='%s'>", url_esc);
-    httpd_resp_sendstr_chunk(req, buf);
-    snprintf(buf, sizeof(buf),
-        "<label>Username</label><input name='mqtt_user' value='%s'>", user_esc);
-    httpd_resp_sendstr_chunk(req, buf);
-    snprintf(buf, sizeof(buf),
-        "<label>Password</label>"
-        "<input name='mqtt_pass' type='password' placeholder='%s' autocomplete='new-password'>"
-        "<label style='font-weight:normal'>"
-        "<input type='checkbox' name='mqtt_pass_clear' value='1' style='width:auto'> "
-        "Clear the saved password</label>",
-        current_config->mqtt_pass[0] ? "unchanged, type to replace" : "(none set)");
-    httpd_resp_sendstr_chunk(req, buf);
-    httpd_resp_sendstr_chunk(req, "</div>");
+    /* MQTT & Publish Interval */
+    {
+        char url_esc[512], user_esc[256];
+        html_escape(url_esc,  current_config->mqtt_url,  sizeof(url_esc));
+        html_escape(user_esc, current_config->mqtt_user, sizeof(user_esc));
+
+        httpd_resp_sendstr_chunk(req, "<div class='card'><h2>MQTT &amp; Telemetry</h2>");
+        snprintf(buf, sizeof(buf),
+            "<label for='mqtt_url'>Broker URL</label>"
+            "<input id='mqtt_url' name='mqtt_url' maxlength='127' placeholder='mqtt://192.168.1.100' "
+                "autocapitalize='off' autocorrect='off' spellcheck='false' value='%s'>"
+            "<small class='hint'>Example: <code>mqtt://192.168.1.100</code> or "
+                "<code>mqtts://host:8883</code>. Leave blank to disable MQTT.</small>",
+            url_esc);
+        httpd_resp_sendstr_chunk(req, buf);
+
+        snprintf(buf, sizeof(buf),
+            "<label for='mqtt_user'>Username</label>"
+            "<input id='mqtt_user' name='mqtt_user' maxlength='63' autocapitalize='off' autocorrect='off' "
+                "spellcheck='false' value='%s'>"
+            "<label for='mqtt_pass'>Password</label>"
+            "<div class='row'>"
+                "<input id='mqtt_pass' name='mqtt_pass' type='password' maxlength='63' "
+                    "placeholder='%s' autocomplete='new-password'>"
+                "<button type='button' class='btn-sec btn-sm' onclick=\"togglePass('mqtt_pass',this)\">Show</button>"
+            "</div>",
+            user_esc,
+            current_config->mqtt_pass[0] ? "unchanged, type to replace" : "(none set)");
+        httpd_resp_sendstr_chunk(req, buf);
+
+        if (current_config->mqtt_pass[0] != '\0') {
+            httpd_resp_sendstr_chunk(req,
+                "<label class='chk'>"
+                "<input type='checkbox' id='mqtt_pass_clear' name='mqtt_pass_clear' value='1'> "
+                "Clear the saved password</label>");
+        }
+
+        snprintf(buf, sizeof(buf),
+            "<label for='interval'>Publish Interval (seconds)</label>"
+            "<input id='interval' name='interval' type='number' min='5' max='300' value='%lu'>"
+            "<small class='hint'>How often UPS telemetry is published to MQTT (5–300 s).</small>"
+            "</div>",
+            (unsigned long)(current_config->publish_interval_ms / 1000));
+        httpd_resp_sendstr_chunk(req, buf);
+    }
+
+    httpd_resp_sendstr_chunk(req,
+        "<script>"
+        "function togglePass(id,btn){"
+        "var p=document.getElementById(id);if(!p)return;"
+        "if(p.type==='password'){p.type='text';btn.textContent='Hide';}"
+        "else{p.type='password';btn.textContent='Show';}}"
+        "function bindPassClear(pid,cid){"
+        "var p=document.getElementById(pid),c=document.getElementById(cid);"
+        "if(!p||!c)return;"
+        "c.onchange=function(){if(c.checked){p.value='';p.disabled=true;}else p.disabled=false;};"
+        "p.oninput=function(){if(p.value)c.checked=false;};}"
+        "bindPassClear('wifi_pass','wifi_pass_clear');"
+        "bindPassClear('mqtt_pass','mqtt_pass_clear');"
+        "</script>");
 
     /* Device Identity. Below WiFi and MQTT because both defaults are derived from
        the MAC and work untouched — this is the card you only visit on purpose. */
-    char idbuf[768];
-    snprintf(idbuf, sizeof(idbuf),
-        "<div class='card'><h2>Device Identity</h2>"
-        "<label>Friendly Name</label>"
-        "<input name='device_name' maxlength='63' placeholder='APC UPS (MAC)' value='%s'>"
-        "<label>Device ID slug</label>"
-        "<input name='device_slug' maxlength='23' placeholder='(MAC-derived)' value='%s'>"
-        "<small style='color:#8080a0'>MQTT id becomes "
-        "<b>apc_ups_&lt;slug&gt;</b>. Leave blank to use the MAC address. "
-        "a-z 0-9 _ - only. Changing this makes a new Home Assistant device.</small>"
-        "</div>",
-        name_esc, slug_esc);
-    httpd_resp_sendstr_chunk(req, idbuf);
+    {
+        uint8_t mac[6] = {0};
+        esp_efuse_mac_get_default(mac);
+        char mac_colon[20], mac_hex[16];
+        snprintf(mac_colon, sizeof(mac_colon), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        snprintf(mac_hex, sizeof(mac_hex), "%02x%02x%02x%02x%02x%02x",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
-    /* Interval */
-    snprintf(buf, sizeof(buf),
-        "<div class='card'><h2>Publish Interval</h2>"
-        "<label>Seconds</label>"
-        "<input name='interval' type='number' min='5' max='300' value='%lu'>"
-        "</div>",
-        (unsigned long)(current_config->publish_interval_ms / 1000));
-    httpd_resp_sendstr_chunk(req, buf);
+        char name_esc[384], slug_esc[64];
+        html_escape(name_esc, current_config->device_name, sizeof(name_esc));
+        html_escape(slug_esc, current_config->device_slug, sizeof(slug_esc));
+        const char *init_id = slug_esc[0] ? slug_esc : mac_hex;
+
+        snprintf(buf, sizeof(buf),
+            "<div class='card'><h2>Device Identity</h2>"
+            "<label for='device_name'>Friendly Name</label>"
+            "<input id='device_name' name='device_name' maxlength='63' placeholder='APC UPS (%s)' value='%s'>"
+            "<label for='device_slug'>Device ID Slug</label>"
+            "<input id='device_slug' name='device_slug' maxlength='23' placeholder='(MAC: %s)' "
+                "autocapitalize='off' autocorrect='off' spellcheck='false' value='%s'>"
+            "<small class='hint'>MAC: <code>%s</code> &middot; MQTT Device ID: "
+                "<code id='id_preview'>apc_ups_%s</code><br>"
+                "Allowed: a-z, 0-9, _ and -. Leave blank to use the MAC address. "
+                "Changing this creates a new Home Assistant device.</small>"
+            "</div>"
+            "<script>var macHex='%s';"
+            "var slugIn=document.getElementById('device_slug'),idPrev=document.getElementById('id_preview');"
+            "function updateIdPreview(){"
+            "var s=slugIn.value.toLowerCase().replace(/[^a-z0-9_-]/g,'').slice(0,23);"
+            "idPrev.textContent='apc_ups_'+(s||macHex);}"
+            "slugIn.oninput=updateIdPreview;updateIdPreview();</script>",
+            mac_colon, name_esc, mac_hex, slug_esc, mac_colon, init_id, mac_hex);
+        httpd_resp_sendstr_chunk(req, buf);
+    }
 
     /* Status LED (stored in NVS so one firmware binary works on any ESP32-S3 board) */
     const char *cur_mode = !current_config->led_enabled ? "off"
                          : (current_config->led_ws2812 ? "ws2812"
                          : (current_config->led_active_low ? "gpio_low" : "gpio_high"));
-    char ledbuf[1024];
-    snprintf(ledbuf, sizeof(ledbuf),
+    snprintf(buf, sizeof(buf),
         "<div class='card'><h2>Status LED</h2>"
-        "<label>Board Preset</label>"
+        "<label for='led_preset'>Board Preset</label>"
         "<select id='led_preset'>"
             "<option value='48:ws2812'>GPIO 48 — WS2812 (S3 N16R8 / N8R8 / SuperMini)</option>"
             "<option value='38:ws2812'>GPIO 38 — WS2812 (DevKitC v1.1)</option>"
@@ -445,68 +679,175 @@ static esp_err_t root_handler(httpd_req_t *req)
             "<option value='off'>Disabled</option>"
             "<option value='custom'>Custom...</option>"
         "</select>"
-        "<label>Driver Mode</label>"
+        "<label for='led_mode'>Driver Mode</label>"
         "<select name='led_mode' id='led_mode'>"
             "<option value='ws2812'%s>WS2812 RGB</option>"
             "<option value='gpio_high'%s>Plain GPIO (active high)</option>"
             "<option value='gpio_low'%s>Plain GPIO (active low)</option>"
             "<option value='off'%s>Disabled</option>"
         "</select>"
-        "<label>GPIO Pin</label>"
-        "<input name='led_gpio' id='led_gpio' type='number' min='1' max='48' value='%d'>"
-        "<small style='color:#8080a0'>Reserved pins rejected: 0, 3, 19-20 (USB), 26-37 (Flash/PSRAM), 43-46.</small>"
+        "<label for='led_gpio'>GPIO Pin</label>"
+        "<div class='row'>"
+            "<input name='led_gpio' id='led_gpio' type='number' min='1' max='48' value='%d'>"
+            "<button type='button' id='btn_led_test' class='btn-sec btn-sm' onclick='testLed()'>Test LED (3s)</button>"
+        "</div>"
+        "<small id='led_test_stat' class='hint'></small>"
+        "<small class='hint'>Reserved pins rejected: 0, 3, 19-20 (USB), 26-37 (Flash/PSRAM), 43-46.</small>"
         "</div>",
         strcmp(cur_mode, "ws2812")    == 0 ? " selected" : "",
         strcmp(cur_mode, "gpio_high") == 0 ? " selected" : "",
         strcmp(cur_mode, "gpio_low")  == 0 ? " selected" : "",
         strcmp(cur_mode, "off")       == 0 ? " selected" : "",
         (int)current_config->led_gpio);
-    httpd_resp_sendstr_chunk(req, ledbuf);
+    httpd_resp_sendstr_chunk(req, buf);
 
     httpd_resp_sendstr_chunk(req,
         "<script>"
         "var lp=document.getElementById('led_preset'),"
         "lm=document.getElementById('led_mode'),"
-        "lg=document.getElementById('led_gpio');"
+        "lg=document.getElementById('led_gpio'),"
+        "btnTest=document.getElementById('btn_led_test'),"
+        "ledStat=document.getElementById('led_test_stat'),"
+        "ledTimer=null;"
+        "function isSafePin(p){"
+        "if(isNaN(p)||p<1||p>48)return false;"
+        "if(p===3||p===19||p===20||(p>=26&&p<=37)||(p>=43&&p<=46))return false;"
+        "return true;}"
+        "function checkLedPin(){"
+        "if(lm.value==='off'){lg.setCustomValidity('');return;}"
+        "var p=/^\\d+$/.test(lg.value)?parseInt(lg.value,10):NaN;"
+        "lg.setCustomValidity(isSafePin(p)?'':'GPIO pin must be 1-48 and not reserved (0, 3, 19-20, 26-37, 43-46).');}"
         "function syncLedPreset(){"
-        "if(lm.value==='off'){lp.value='off';lg.disabled=true;return;}"
-        "lg.disabled=false;"
+        "if(lm.value==='off'){lp.value='off';lg.disabled=true;btnTest.disabled=true;checkLedPin();return;}"
+        "lg.disabled=false;btnTest.disabled=false;"
         "var k=lg.value+':'+lm.value;"
         "lp.value=(k==='48:ws2812'||k==='38:ws2812'||k==='21:ws2812')?k:'custom';"
-        "}"
+        "checkLedPin();}"
         "lp.onchange=function(){"
-        "if(this.value==='off'){lm.value='off';}"
-        "else if(this.value!=='custom'){"
-        "var p=this.value.split(':');lg.value=p[0];lm.value=p[1];}"
-        "syncLedPreset();"
+        "if(this.value==='off'){lm.value='off';lg.disabled=true;btnTest.disabled=true;checkLedPin();}"
+        "else if(this.value==='custom'){"
+        "if(lm.value==='off')lm.value='ws2812';"
+        "lg.disabled=false;btnTest.disabled=false;checkLedPin();lg.focus();lg.select();"
+        "}else{"
+        "var p=this.value.split(':');lg.value=p[0];lm.value=p[1];lg.disabled=false;btnTest.disabled=false;checkLedPin();}"
         "};"
         "lm.onchange=syncLedPreset;"
         "lg.oninput=syncLedPreset;"
         "syncLedPreset();"
+        "function testLed(){"
+        "if(lm.value==='off')return;"
+        "checkLedPin();if(!lg.checkValidity()){lg.reportValidity();return;}"
+        "var p=parseInt(lg.value,10),ws=(lm.value==='ws2812')?1:0,al=(lm.value==='gpio_low')?1:0;"
+        "if(ledTimer){clearTimeout(ledTimer);ledTimer=null;}"
+        "ledStat.className='hint';ledStat.textContent='Testing GPIO '+p+'...';"
+        "fetch('/led?gpio='+p+'&ws='+ws+'&actlow='+al+'&r=255&g=106&b=0',{method:'POST'})"
+        ".then(function(r){return r.text().then(function(t){return {ok:r.ok,t:t};});})"
+        ".then(function(o){"
+        "if(!o.ok){ledStat.className='hint offline';ledStat.textContent='Test failed: '+o.t;return;}"
+        "ledStat.className='hint online';ledStat.textContent='LED lit on GPIO '+p+' (3s test) — check the board!';"
+        "ledTimer=setTimeout(function(){"
+        "fetch('/led?restore=1',{method:'POST'}).then(function(){"
+        "ledStat.className='hint';ledStat.textContent='Test complete (saved LED restored).';"
+        "}).catch(function(){});},3000);"
+        "}).catch(function(e){ledStat.className='hint offline';ledStat.textContent='Test failed: '+e;});}"
+        "</script>");
+
+    snprintf(buf, sizeof(buf),
+        "<details class='adv'>"
+        "<summary>Advanced Options</summary>"
+        "<input type='hidden' name='wifi_ps_present' value='1'>"
+        "<label class='chk'>"
+        "<input type='checkbox' id='wifi_ps_none' name='wifi_ps_none' value='1'%s> "
+        "Disable WiFi power save (lower latency, ~40–80 mA higher draw)"
+        "</label>"
+        "<small class='hint'>Keep unchecked inside a UPS enclosure to reduce heat and draw. "
+        "Power save is automatically lifted during OTA uploads.</small>"
+        "</details>"
+        "<button type='submit'>Save &amp; Reboot</button></form>",
+        current_config->wifi_ps_none ? " checked" : "");
+    httpd_resp_sendstr_chunk(req, buf);
+
+    /* Firmware Update (OTA over HTTP) — its own action, outside the config form */
+    {
+        const esp_partition_t *running = esp_ota_get_running_partition();
+        const esp_partition_t *update  = esp_ota_get_next_update_partition(NULL);
+        unsigned long max_ota_bytes    = update ? (unsigned long)update->size : 0UL;
+        bool pending = ota_pending_verify();
+
+        snprintf(buf, sizeof(buf),
+            "<div class='card'><h2>Firmware Update</h2>"
+            "<p>Running: <span class='val'>v" HMS_ESP_APC_VERSION "</span> "
+            "<span class='ver'>%s%s</span></p>"
+            "<label for='fw'>Select OTA Firmware (.bin)</label>"
+            "<input type='file' id='fw' accept='.bin'>"
+            "<button type='button' id='btn_ota' class='btn-accent' onclick='doOta()'>Upload &amp; Flash</button>"
+            "<div class='pbar' id='otabar' style='display:none'><div class='pfill' id='otafill'></div></div>"
+            "<p id='otastat' class='hint'></p>"
+            "<small class='hint'>Upload <code>*-ota.bin</code> only — do <b>not</b> upload "
+            "<code>*-factory.bin</code> (max ~%lu KB).</small></div>"
+            "<script>var maxOtaSize=%lu;</script>",
+            running ? running->label : "?",
+            pending ? " - pending verify" : "",
+            max_ota_bytes / 1024UL,
+            max_ota_bytes);
+        httpd_resp_sendstr_chunk(req, buf);
+    }
+
+    httpd_resp_sendstr_chunk(req,
+        "<script>"
+        "function doOta(){"
+        "var inp=document.getElementById('fw'),f=inp.files[0];"
+        "if(!f){alert('Pick a *-ota.bin file first.');return;}"
+        "var s=document.getElementById('otastat'),"
+        "bar=document.getElementById('otabar'),"
+        "fill=document.getElementById('otafill'),"
+        "btn=document.getElementById('btn_ota');"
+        "if(/(factory|merged)/i.test(f.name)){"
+        "s.className='hint offline';"
+        "s.textContent='Blocked: \"'+f.name+'\" looks like a factory/merged image. Select the *-ota.bin file instead.';"
+        "return;}"
+        "if(maxOtaSize>0&&f.size>maxOtaSize){"
+        "s.className='hint offline';"
+        "s.textContent='File too large ('+Math.round(f.size/1024)+' KB > '+Math.round(maxOtaSize/1024)+' KB partition).';"
+        "return;}"
+        "btn.disabled=true;inp.disabled=true;"
+        "bar.style.display='block';fill.style.width='0%';"
+        "s.className='hint';s.textContent='Uploading '+f.name+' ('+Math.round(f.size/1024)+' KB)... do not power off.';"
+        "var x=new XMLHttpRequest();"
+        "x.open('POST','/ota',true);"
+        "x.upload.onprogress=function(e){"
+        "if(e.lengthComputable&&e.total>0){"
+        "var pct=Math.round((e.loaded*100)/e.total);"
+        "fill.style.width=pct+'%';"
+        "s.textContent='Uploading '+pct+'% ('+Math.round(e.loaded/1024)+' / '+Math.round(e.total/1024)+' KB)... do not power off.';}};"
+        "x.onload=function(){"
+        "if(x.status>=200&&x.status<300){"
+        "fill.style.width='100%';s.className='hint online';"
+        "s.textContent=(x.responseText||'OK, firmware flashed.')+' Rebooting — reloading in ~20s...';"
+        "setTimeout(function(){location.reload();},20000);"
+        "}else{"
+        "btn.disabled=false;inp.disabled=false;s.className='hint offline';"
+        "s.textContent='Failed ('+x.status+'): '+(x.responseText||'Unknown error');}};"
+        "x.onerror=function(){btn.disabled=false;inp.disabled=false;s.className='hint offline';s.textContent='Upload failed (network error).';};"
+        "x.onabort=function(){btn.disabled=false;inp.disabled=false;s.className='hint offline';s.textContent='Upload aborted.';};"
+        "x.send(f);}"
         "</script>");
 
     httpd_resp_sendstr_chunk(req,
-        "<button type='submit'>Save &amp; Reboot</button></form>");
-
-    /* Firmware Update (OTA over HTTP) — its own action, outside the config form */
-    httpd_resp_sendstr_chunk(req,
-        "<div class='card'><h2>Firmware Update</h2>"
-        "<p>Running firmware: <span class='val'>v" HMS_ESP_APC_VERSION "</span></p>"
-        "<label>Select .bin</label>"
-        "<input type='file' id='fw' accept='.bin'>"
-        "<button type='button' onclick='doOta()'>Upload &amp; Flash</button>"
-        "<p id='otastat' style='color:#a0a0c0'></p></div>"
+        "<div class='card'><h2>System Maintenance</h2>"
+        "<p class='hint' style='margin-top:0'>Restart the bridge without changing settings, "
+        "or erase all saved WiFi, MQTT, identity, and LED configuration from NVS.</p>"
+        "<div class='sys-row'>"
+        "<form method='POST' action='/reboot' onsubmit=\"return confirm('Reboot the bridge now? (Takes ~20s including boot delay.)')\">"
+        "<button type='submit' class='btn-sec'>Reboot Device</button></form>"
+        "<form method='POST' action='/reset' onsubmit='return confirmReset()'>"
+        "<input type='hidden' name='confirm' value='1'>"
+        "<button type='submit' class='btn-danger'>Factory Reset</button></form>"
+        "</div></div>"
         "<script>"
-        "function doOta(){"
-        "var f=document.getElementById('fw').files[0];"
-        "if(!f){alert('Pick a .bin file first');return;}"
-        "var s=document.getElementById('otastat');"
-        "s.textContent='Uploading '+f.name+' ('+f.size+' bytes)... do not power off.';"
-        "fetch('/ota',{method:'POST',body:f})"
-        ".then(function(r){return r.text().then(function(t){return {ok:r.ok,t:t};});})"
-        ".then(function(o){s.textContent=o.ok?(o.t+' Rebooting, reconnect in ~20s.'):('Failed: '+o.t);})"
-        ".catch(function(e){s.textContent='Upload failed: '+e;});"
-        "}"
+        "function confirmReset(){"
+        "if(!confirm('Erase ALL saved WiFi, MQTT, Device Identity, and LED settings from NVS?'))return false;"
+        "return confirm('Confirm Factory Reset: the device will reboot into the open APC-XXXX setup portal.');}"
         "</script>");
 
     httpd_resp_sendstr_chunk(req, "</body></html>");
@@ -516,13 +857,30 @@ static esp_err_t root_handler(httpd_req_t *req)
 
 /* ═══════════════ GET /scan — nearby networks, JSON ═══════════════ */
 
-/* Hands back the list captured before the AP came up. No scanning happens here:
-   doing it on request would pull the shared radio off the AP channel and drop
-   the client waiting on the response. */
+/* Hands back the cached scan JSON in portal mode; in STA mode ?refresh=1 runs
+   a live scan first. */
 static esp_err_t scan_handler(httpd_req_t *req)
 {
+    set_no_cache(req);
+
+    char q[64] = {0};
+    char v[16];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "refresh", v, sizeof(v)) == ESP_OK &&
+        strcmp(v, "1") == 0 && !wifi_portal_active()) {
+        wifi_scan_now();
+    }
+
+    char *json = malloc(2048);
+    if (!json) {
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_send(req, wifi_scan_json(), HTTPD_RESP_USE_STRLEN);
+    }
+    wifi_scan_json_copy(json, 2048);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, wifi_scan_json(), HTTPD_RESP_USE_STRLEN);
+    esp_err_t rc = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    free(json);
+    return rc;
 }
 
 /* ═══════════════ POST /ota — Firmware Update (esp_ota) ═══════════════ */
@@ -661,10 +1019,11 @@ static esp_err_t ota_post_handler_inner(httpd_req_t *req)
 
 static esp_err_t status_handler(httpd_req_t *req)
 {
+    set_no_cache(req);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    char buf[512];
+    char buf[1536];
 
-    send_page_header(req, "APC UPS Status", true);
+    send_page_header(req, "APC UPS Status", "/status", true);
 
     /* UPS Metrics */
     ups_metrics_t m;
@@ -722,38 +1081,75 @@ static esp_err_t status_handler(httpd_req_t *req)
     httpd_resp_sendstr_chunk(req, "</table></div>");
 
     /* Connection Info */
-    char ssid_esc[128], url_esc[256], led_esc[192], fw_info[96];
-    html_escape(ssid_esc, current_config->wifi_ssid, sizeof(ssid_esc));
-    html_escape(url_esc,  current_config->mqtt_url,  sizeof(url_esc));
-    html_escape(led_esc,  led_status_info(),         sizeof(led_esc));
+    {
+        char ssid_esc[256], url_esc[512], led_esc[192], fw_info[96];
+        html_escape(ssid_esc, current_config->wifi_ssid, sizeof(ssid_esc));
+        html_escape(url_esc,  current_config->mqtt_url,  sizeof(url_esc));
+        html_escape(led_esc,  led_status_info(),         sizeof(led_esc));
 
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
-    bool pending = (running != NULL &&
-                    esp_ota_get_state_partition(running, &ota_state) == ESP_OK &&
-                    ota_state == ESP_OTA_IMG_PENDING_VERIFY);
-    snprintf(fw_info, sizeof(fw_info), "v" HMS_ESP_APC_VERSION " (%s%s)",
-             running ? running->label : "?",
-             pending ? " - pending verify" : "");
+        const esp_partition_t *running = esp_ota_get_running_partition();
+        bool pending = ota_pending_verify();
+        snprintf(fw_info, sizeof(fw_info), "v" HMS_ESP_APC_VERSION " (%s%s)",
+                 running ? running->label : "?",
+                 pending ? " - pending verify" : "");
 
-    char connbuf[1280];
-    snprintf(connbuf, sizeof(connbuf),
-        "<div class='card'><h2>Connection</h2><table>"
-        "<tr><th>Firmware</th><td class='val'>%s</td></tr>"
-        "<tr><th>WiFi</th><td class='val'>%s</td></tr>"
-        "<tr><th>MQTT Broker</th><td class='val'>%s</td></tr>"
-        "<tr><th>USB UPS</th><td class='val %s'>%s</td></tr>"
-        "<tr><th>Status LED</th><td class='val'>%s</td></tr>"
-        "<tr><th>Publish Interval</th><td class='val'>%lu s</td></tr>"
-        "</table></div>",
-        fw_info,
-        ssid_esc,
-        url_esc,
-        usb_ups_is_connected() ? "online" : "offline",
-        usb_ups_is_connected() ? "Connected" : "Disconnected",
-        led_esc,
-        (unsigned long)(current_config->publish_interval_ms / 1000));
-    httpd_resp_sendstr_chunk(req, connbuf);
+        httpd_resp_sendstr_chunk(req, "<div class='card'><h2>Connection</h2><table>");
+        snprintf(buf, sizeof(buf),
+            "<tr><th>Firmware</th><td class='val'>%s</td></tr>", fw_info);
+        httpd_resp_sendstr_chunk(req, buf);
+
+        char ip_str[20] = {0};
+        int rssi = 0;
+        if (wifi_portal_active()) {
+            char portal_esc[64];
+            html_escape(portal_esc, wifi_portal_ssid(), sizeof(portal_esc));
+            snprintf(buf, sizeof(buf),
+                "<tr><th>WiFi</th><td class='val'>Portal %s (" PORTAL_IP_STR ")</td></tr>",
+                portal_esc);
+        } else if (wifi_get_ip_str(ip_str, sizeof(ip_str))) {
+            if (wifi_get_rssi(&rssi)) {
+                snprintf(buf, sizeof(buf),
+                    "<tr><th>WiFi</th><td class='val online'>%s (%d dBm) &middot; %s</td></tr>",
+                    ssid_esc, rssi, ip_str);
+            } else {
+                snprintf(buf, sizeof(buf),
+                    "<tr><th>WiFi</th><td class='val online'>%s &middot; %s</td></tr>",
+                    ssid_esc, ip_str);
+            }
+        } else {
+            snprintf(buf, sizeof(buf),
+                "<tr><th>WiFi</th><td class='val offline'>%s (Disconnected)</td></tr>",
+                ssid_esc[0] ? ssid_esc : "(unconfigured)");
+        }
+        httpd_resp_sendstr_chunk(req, buf);
+
+        if (current_config->mqtt_url[0] == '\0') {
+            snprintf(buf, sizeof(buf),
+                "<tr><th>MQTT Broker</th><td class='muted'>Disabled</td></tr>");
+        } else if (mqtt_is_connected()) {
+            snprintf(buf, sizeof(buf),
+                "<tr><th>MQTT Broker</th><td class='val online'>%s &mdash; Connected</td></tr>",
+                url_esc);
+        } else {
+            snprintf(buf, sizeof(buf),
+                "<tr><th>MQTT Broker</th><td class='val offline'>%s &mdash; Disconnected</td></tr>",
+                url_esc);
+        }
+        httpd_resp_sendstr_chunk(req, buf);
+
+        snprintf(buf, sizeof(buf),
+            "<tr><th>USB UPS</th><td class='val %s'>%s</td></tr>"
+            "<tr><th>Status LED</th><td class='val'>%s</td></tr>"
+            "<tr><th>WiFi Power Save</th><td class='val'>%s</td></tr>"
+            "<tr><th>Publish Interval</th><td class='val'>%lu s</td></tr>"
+            "</table></div>",
+            usb_ups_is_connected() ? "online" : "offline",
+            usb_ups_is_connected() ? "Connected" : "Disconnected",
+            led_esc,
+            current_config->wifi_ps_none ? "Disabled (max throughput)" : "Min Modem (OTA boost)",
+            (unsigned long)(current_config->publish_interval_ms / 1000));
+        httpd_resp_sendstr_chunk(req, buf);
+    }
 
     /* Serial Logs */
     httpd_resp_sendstr_chunk(req,
@@ -984,20 +1380,389 @@ static esp_err_t hid_handler(httpd_req_t *req)
 
 /* ═══════════════ POST /save — Save Config & Reboot ═══════════════ */
 
+#define SAVE_MAX_BODY 2048
+
+static bool check_same_origin(httpd_req_t *req)
+{
+    char origin[160] = {0};
+    esp_err_t err = httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin));
+    if (err == ESP_ERR_NOT_FOUND) {
+        return true;
+    }
+    if (err != ESP_OK || origin[0] == '\0' || strcasecmp(origin, "null") == 0) {
+        return false;
+    }
+
+    const char *scheme_end = strstr(origin, "://");
+    if (!scheme_end) return false;
+    const char *orig_host = scheme_end + 3;
+    const char *slash = strchr(orig_host, '/');
+    size_t orig_len = slash ? (size_t)(slash - orig_host) : strlen(orig_host);
+    if (orig_len == 0) return false;
+
+    char host[128] = {0};
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK || host[0] == '\0') {
+        return false;
+    }
+    return (strlen(host) == orig_len && strncasecmp(orig_host, host, orig_len) == 0);
+}
+
+static esp_err_t reject_cross_origin_text(httpd_req_t *req)
+{
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_set_status(req, "403 Forbidden");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_sendstr(req, "Cross-origin request blocked");
+    return ESP_OK;
+}
+
+static esp_err_t send_save_error(httpd_req_t *req, const char *status, const char *msg)
+{
+    char msg_esc[512];
+    html_escape(msg_esc, msg, sizeof(msg_esc));
+
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    send_page_header(req, "Configuration Error", NULL, false);
+    httpd_resp_sendstr_chunk(req,
+        "<div class='card alert-err'><h2>Request Rejected</h2>"
+        "<p class='offline'>");
+    httpd_resp_sendstr_chunk(req, msg_esc);
+    httpd_resp_sendstr_chunk(req,
+        "</p><p><a href='javascript:history.back()'>&larr; Back to form</a> | "
+        "<a href='/'>Reload Config</a></p>"
+        "</div></body></html>");
+    httpd_resp_sendstr_chunk(req, NULL);
+    return ESP_OK;
+}
+
+static void send_reboot_page(httpd_req_t *req, const char *title, const char *lead_msg,
+                             bool wifi_changed, const char *new_ssid)
+{
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    send_page_header(req, title, "/", false);
+    httpd_resp_sendstr_chunk(req, "<div class='card'><h2>Rebooting Device</h2><p>");
+    httpd_resp_sendstr_chunk(req, lead_msg);
+    httpd_resp_sendstr_chunk(req, "</p>");
+
+    if (wifi_changed && new_ssid != NULL && new_ssid[0] != '\0') {
+        char ssid_esc[256];
+        char msgbuf[512];
+        html_escape(ssid_esc, new_ssid, sizeof(ssid_esc));
+        snprintf(msgbuf, sizeof(msgbuf),
+            "<p>Reconnect to WiFi <code>%s</code> and open the bridge IP address in ~20 seconds.</p>"
+            "</div></body></html>",
+            ssid_esc);
+        httpd_resp_sendstr_chunk(req, msgbuf);
+    } else if (wifi_portal_active()) {
+        char portal_esc[64];
+        char msgbuf[384];
+        html_escape(portal_esc, wifi_portal_ssid(), sizeof(portal_esc));
+        snprintf(msgbuf, sizeof(msgbuf),
+            "<p>Stay connected to <code>%s</code> and <a href='/'>reload</a> in ~20 seconds.</p>"
+            "</div></body></html>",
+            portal_esc);
+        httpd_resp_sendstr_chunk(req, msgbuf);
+    } else {
+        httpd_resp_sendstr_chunk(req,
+            "<p>Reloading automatically in <strong id='cd'>20</strong>s "
+            "(<a href='/'>reload now</a>).</p></div>"
+            "<script>var s=20,e=document.getElementById('cd');"
+            "setInterval(function(){if(--s<=0)location.href='/';else e.textContent=s;},1000);</script>"
+            "</body></html>");
+    }
+    httpd_resp_sendstr_chunk(req, NULL);
+}
+
+static bool apply_password_field(const char *body, const char *pass_key, const char *clear_key,
+                                 char *dst, size_t dst_size, const char *label,
+                                 char *val, size_t val_size, char *err_buf, size_t err_buf_size)
+{
+    char clear_val[16];
+    bool has_clear = (get_form_value(body, clear_key, clear_val, sizeof(clear_val)) &&
+                      strcmp(clear_val, "1") == 0);
+    bool has_pass  = (get_form_value(body, pass_key, val, val_size) && val[0] != '\0');
+
+    if (has_clear && has_pass) {
+        snprintf(err_buf, err_buf_size, "Cannot simultaneously clear and set the %s password.", label);
+        return false;
+    }
+    if (has_clear) {
+        dst[0] = '\0';
+    } else if (has_pass) {
+        if (strlen(val) >= dst_size) {
+            snprintf(err_buf, err_buf_size, "%s password is too long (max %u characters).",
+                     label, (unsigned)(dst_size - 1));
+            return false;
+        }
+        strlcpy(dst, val, dst_size);
+    }
+    return true;
+}
+
 static esp_err_t save_handler(httpd_req_t *req)
 {
-    char body[1024];
-    if (req->content_len <= 0) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No data received");
-        return ESP_FAIL;
+    if (!check_same_origin(req)) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+        return send_save_error(req, "403 Forbidden", "Cross-origin request blocked.");
     }
-    if (req->content_len >= (int)sizeof(body)) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Form too large");
-        return ESP_FAIL;
+    if (ota_pending_verify()) {
+        ESP_LOGW(TAG, "Save blocked: OTA verification pending");
+        return send_save_error(req, "409 Conflict",
+            "Firmware is pending OTA verification (~15s after boot). "
+            "Wait a few seconds and try saving again so the new firmware is not rolled back.");
+    }
+    if (req->content_len <= 0) {
+        return send_save_error(req, "400 Bad Request", "No configuration data received.");
+    }
+    if (req->content_len >= SAVE_MAX_BODY) {
+        return send_save_error(req, "400 Bad Request", "Form data is too large.");
+    }
+
+    char *body = malloc((size_t)req->content_len + 1);
+    if (!body) {
+        return send_save_error(req, "500 Internal Server Error",
+                               "Out of memory while saving configuration.");
     }
 
     int received = 0;
     int timeouts = 0;
+    while (received < req->content_len) {
+        int r = httpd_req_recv(req, body + received, req->content_len - received);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts <= 3) continue;
+            free(body);
+            httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, "Receive timeout");
+            return ESP_FAIL;
+        }
+        timeouts = 0;
+        if (r <= 0) {
+            free(body);
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Receive failed");
+            return ESP_FAIL;
+        }
+        received += r;
+    }
+    body[received] = '\0';
+
+    app_config_t new_config = *current_config;
+    char val[160];
+    char err_buf[160];
+    const char *err_status = "400 Bad Request";
+    const char *err_msg = NULL;
+
+    if (get_form_value(body, "wifi_ssid", val, sizeof(val))) {
+        if (is_blank(val)) {
+            err_msg = "WiFi SSID cannot be empty.";
+            goto validation_error;
+        }
+        if (strlen(val) > 32) {
+            err_msg = "WiFi SSID must be at most 32 bytes.";
+            goto validation_error;
+        }
+        strlcpy(new_config.wifi_ssid, val, sizeof(new_config.wifi_ssid));
+        new_config.provisioned = true;
+    } else if (new_config.wifi_ssid[0] == '\0') {
+        err_msg = "WiFi SSID is required.";
+        goto validation_error;
+    }
+
+    /* Password fields render empty (never disclosed), so an empty submission
+       means "leave it alone". Only a non-empty value overwrites the stored one,
+       and the explicit checkbox is the only way to erase one. */
+    if (!apply_password_field(body, "wifi_pass", "wifi_pass_clear",
+                              new_config.wifi_pass, sizeof(new_config.wifi_pass), "WiFi",
+                              val, sizeof(val), err_buf, sizeof(err_buf))) {
+        err_msg = err_buf;
+        goto validation_error;
+    }
+
+    if (get_form_value(body, "mqtt_url", val, sizeof(val))) {
+        trim_whitespace(val);
+        if (strlen(val) >= sizeof(new_config.mqtt_url)) {
+            err_msg = "MQTT Broker URL is too long (max 127 characters).";
+            goto validation_error;
+        }
+        if (!mqtt_url_is_valid(val)) {
+            err_msg = "Invalid MQTT Broker URL. Use mqtt://host[:port] (or mqtts://), or leave blank to disable MQTT.";
+            goto validation_error;
+        }
+        strlcpy(new_config.mqtt_url, val, sizeof(new_config.mqtt_url));
+    }
+
+    if (get_form_value(body, "mqtt_user", val, sizeof(val))) {
+        trim_whitespace(val);
+        if (strlen(val) >= sizeof(new_config.mqtt_user)) {
+            err_msg = "MQTT username is too long (max 63 characters).";
+            goto validation_error;
+        }
+        strlcpy(new_config.mqtt_user, val, sizeof(new_config.mqtt_user));
+    }
+
+    if (!apply_password_field(body, "mqtt_pass", "mqtt_pass_clear",
+                              new_config.mqtt_pass, sizeof(new_config.mqtt_pass), "MQTT",
+                              val, sizeof(val), err_buf, sizeof(err_buf))) {
+        err_msg = err_buf;
+        goto validation_error;
+    }
+
+    if (get_form_value(body, "interval", val, sizeof(val))) {
+        trim_whitespace(val);
+        char *endptr = NULL;
+        long secs = strtol(val, &endptr, 10);
+        if (val[0] == '\0' || *endptr != '\0' || secs < 5 || secs > 300) {
+            err_msg = "Publish interval must be between 5 and 300 seconds.";
+            goto validation_error;
+        }
+        new_config.publish_interval_ms = (uint32_t)secs * 1000;
+    }
+
+    if (get_form_value(body, "device_slug", val, sizeof(val))) {
+        trim_whitespace(val);
+        sanitize_slug(new_config.device_slug, val, 24);
+    }
+
+    if (get_form_value(body, "device_name", val, sizeof(val))) {
+        trim_whitespace(val);
+        sanitize_name(new_config.device_name, val, sizeof(new_config.device_name));
+    }
+
+    if (get_form_value(body, "led_mode", val, sizeof(val))) {
+        trim_whitespace(val);
+        if (strcmp(val, "off") == 0) {
+            new_config.led_enabled = false;
+        } else if (strcmp(val, "ws2812") == 0) {
+            new_config.led_enabled = true;
+            new_config.led_ws2812 = true;
+            new_config.led_active_low = false;
+        } else if (strcmp(val, "gpio_high") == 0) {
+            new_config.led_enabled = true;
+            new_config.led_ws2812 = false;
+            new_config.led_active_low = false;
+        } else if (strcmp(val, "gpio_low") == 0) {
+            new_config.led_enabled = true;
+            new_config.led_ws2812 = false;
+            new_config.led_active_low = true;
+        } else {
+            err_msg = "Invalid Status LED driver mode.";
+            goto validation_error;
+        }
+    }
+
+    if (get_form_value(body, "led_gpio", val, sizeof(val))) {
+        trim_whitespace(val);
+        char *endptr = NULL;
+        long g = strtol(val, &endptr, 10);
+        if (val[0] == '\0' || *endptr != '\0' || g < 1 || g > 48 || !led_status_pin_is_safe((int)g)) {
+            if (new_config.led_enabled) {
+                err_msg = "Invalid or reserved LED GPIO pin (allowed 1-48, excluding 0, 3, 19-20, 26-37, 43-46).";
+                goto validation_error;
+            }
+        } else {
+            new_config.led_gpio = (int8_t)g;
+        }
+    }
+
+    if (new_config.led_enabled && (new_config.led_gpio < 1 || !led_status_pin_is_safe(new_config.led_gpio))) {
+        err_msg = "Invalid or reserved LED GPIO pin (allowed 1-48, excluding 0, 3, 19-20, 26-37, 43-46).";
+        goto validation_error;
+    }
+
+    if (get_form_value(body, "wifi_ps_present", val, sizeof(val))) {
+        new_config.wifi_ps_none = (get_form_value(body, "wifi_ps_none", val, sizeof(val)) &&
+                                   strcmp(val, "1") == 0);
+    } else if (get_form_value(body, "wifi_ps_none", val, sizeof(val))) {
+        new_config.wifi_ps_none = (strcmp(val, "1") == 0);
+    }
+
+    esp_err_t err = config_save(&new_config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to save config to NVS: %s", esp_err_to_name(err));
+        err_status = "500 Internal Server Error";
+        err_msg = "Failed to save configuration to NVS.";
+        goto validation_error;
+    }
+
+    bool wifi_changed = wifi_portal_active() ||
+                        (strcmp(current_config->wifi_ssid, new_config.wifi_ssid) != 0);
+
+    *current_config = new_config;
+    free(body);
+
+    ESP_LOGI(TAG, "Config saved to NVS, rebooting...");
+
+    send_reboot_page(req, "Configuration Saved",
+                     "Configuration saved to NVS. The bridge is restarting (includes a 10s USB flash window).",
+                     wifi_changed, new_config.wifi_ssid);
+
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    esp_restart();
+
+    return ESP_OK;
+
+validation_error:
+    free(body);
+    return send_save_error(req, err_status, err_msg);
+}
+
+/* Lift WiFi power save for the upload, then restore it. Wrapping rather than
+ * restoring at each of the inner handler's several exit paths, which is easy to
+ * get wrong. On success the inner handler reboots, so the restore is skipped;
+ * that is fine because a reboot re-applies the configured mode anyway. */
+static esp_err_t ota_post_handler(httpd_req_t *req)
+{
+    if (!check_same_origin(req)) {
+        return reject_cross_origin_text(req);
+    }
+    wifi_power_save_boost(true);
+    esp_err_t rc = ota_post_handler_inner(req);
+    wifi_power_save_boost(false);
+    return rc;
+}
+
+/* ═══════════════ POST /reboot & POST /reset ═══════════════ */
+
+static esp_err_t reboot_handler(httpd_req_t *req)
+{
+    if (!check_same_origin(req)) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+        return send_save_error(req, "403 Forbidden", "Cross-origin request blocked.");
+    }
+    if (ota_pending_verify()) {
+        return send_save_error(req, "409 Conflict",
+            "Firmware is pending OTA verification (~15s after boot). "
+            "Wait a few seconds and try rebooting again so the new firmware is not rolled back.");
+    }
+
+    ESP_LOGI(TAG, "Reboot requested via Web UI");
+    send_reboot_page(req, "Rebooting",
+                     "Rebooting device without changing saved settings (includes a 10s USB flash window).",
+                     false, NULL);
+
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    esp_restart();
+    return ESP_OK;
+}
+
+static esp_err_t factory_reset_handler(httpd_req_t *req)
+{
+    if (!check_same_origin(req)) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+        return send_save_error(req, "403 Forbidden", "Cross-origin request blocked.");
+    }
+    if (ota_pending_verify()) {
+        return send_save_error(req, "409 Conflict",
+            "Firmware is pending OTA verification (~15s after boot). "
+            "Wait a few seconds and try resetting again so the new firmware is not rolled back.");
+    }
+
+    char body[128];
+    if (req->content_len <= 0 || req->content_len >= (int)sizeof(body)) {
+        return send_save_error(req, "400 Bad Request", "Missing factory reset confirmation.");
+    }
+
+    int received = 0, timeouts = 0;
     while (received < req->content_len) {
         int r = httpd_req_recv(req, body + received, req->content_len - received);
         if (r == HTTPD_SOCK_ERR_TIMEOUT) {
@@ -1014,123 +1779,111 @@ static esp_err_t save_handler(httpd_req_t *req)
     }
     body[received] = '\0';
 
-    app_config_t new_config = *current_config;
-    char val[128];
-
-    if (get_form_value(body, "wifi_ssid", val, sizeof(val)))
-        strlcpy(new_config.wifi_ssid, val, sizeof(new_config.wifi_ssid));
-    /* Password fields render empty (never disclosed), so an empty submission
-       means "leave it alone". Only a non-empty value overwrites the stored one,
-       and the explicit checkbox is the only way to erase one. */
-    if (get_form_value(body, "wifi_pass_clear", val, sizeof(val)))
-        new_config.wifi_pass[0] = '\0';
-    else if (get_form_value(body, "wifi_pass", val, sizeof(val)) && val[0])
-        strlcpy(new_config.wifi_pass, val, sizeof(new_config.wifi_pass));
-    if (get_form_value(body, "mqtt_url", val, sizeof(val)))
-        strlcpy(new_config.mqtt_url, val, sizeof(new_config.mqtt_url));
-    if (get_form_value(body, "mqtt_user", val, sizeof(val)))
-        strlcpy(new_config.mqtt_user, val, sizeof(new_config.mqtt_user));
-    if (get_form_value(body, "mqtt_pass_clear", val, sizeof(val)))
-        new_config.mqtt_pass[0] = '\0';
-    else if (get_form_value(body, "mqtt_pass", val, sizeof(val)) && val[0])
-        strlcpy(new_config.mqtt_pass, val, sizeof(new_config.mqtt_pass));
-    if (get_form_value(body, "interval", val, sizeof(val))) {
-        int secs = atoi(val);
-        if (secs >= 5 && secs <= 300)
-            new_config.publish_interval_ms = (uint32_t)secs * 1000;
-    }
-    if (get_form_value(body, "device_slug", val, sizeof(val)))
-        sanitize_slug(new_config.device_slug, val, sizeof(new_config.device_slug));
-    if (get_form_value(body, "device_name", val, sizeof(val)))
-        sanitize_name(new_config.device_name, val, sizeof(new_config.device_name));
-    if (get_form_value(body, "led_mode", val, sizeof(val))) {
-        if (strcmp(val, "off") == 0) {
-            new_config.led_enabled = false;
-        } else if (strcmp(val, "ws2812") == 0) {
-            new_config.led_enabled = true;
-            new_config.led_ws2812 = true;
-            new_config.led_active_low = false;
-        } else if (strcmp(val, "gpio_high") == 0) {
-            new_config.led_enabled = true;
-            new_config.led_ws2812 = false;
-            new_config.led_active_low = false;
-        } else if (strcmp(val, "gpio_low") == 0) {
-            new_config.led_enabled = true;
-            new_config.led_ws2812 = false;
-            new_config.led_active_low = true;
-        }
-    }
-    if (get_form_value(body, "led_gpio", val, sizeof(val))) {
-        int g = atoi(val);
-        if (led_status_pin_is_safe(g)) {
-            new_config.led_gpio = (int8_t)g;
-        }
+    char val[16];
+    if (!get_form_value(body, "confirm", val, sizeof(val)) || strcmp(val, "1") != 0) {
+        return send_save_error(req, "400 Bad Request", "Missing factory reset confirmation.");
     }
 
-    esp_err_t err = config_save(&new_config);
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open("config", NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_erase_all(nvs);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        nvs_close(nvs);
+    }
     if (err != ESP_OK) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to save");
-        return ESP_FAIL;
+        ESP_LOGE(TAG, "Factory reset failed: %s", esp_err_to_name(err));
+        return send_save_error(req, "500 Internal Server Error",
+                               "Failed to erase configuration from NVS.");
     }
 
-    ESP_LOGI(TAG, "Config saved to NVS, rebooting...");
+    current_config->wifi_ssid[0] = '\0';
+    current_config->wifi_pass[0] = '\0';
+    current_config->mqtt_url[0]  = '\0';
+    current_config->mqtt_user[0] = '\0';
+    current_config->mqtt_pass[0] = '\0';
+    current_config->device_slug[0] = '\0';
+    current_config->device_name[0] = '\0';
+    current_config->provisioned = false;
+
+    uint8_t mac[6] = {0};
+    esp_efuse_mac_get_default(mac);
+    char portal_ap[32], msgbuf[384];
+    snprintf(portal_ap, sizeof(portal_ap), "APC-%02X%02X", mac[4], mac[5]);
+
+    ESP_LOGW(TAG, "Factory reset complete, rebooting into portal \"%s\"", portal_ap);
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_sendstr_chunk(req,
-        "<!DOCTYPE html><html><head>"
-        "<meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<style>");
-    httpd_resp_sendstr_chunk(req, PAGE_STYLE);
-    httpd_resp_sendstr_chunk(req,
-        "</style></head><body>"
-        "<h1>Config Saved!</h1>"
-        "<p style='text-align:center'>Rebooting in 2 seconds...</p>"
-        "</body></html>");
+    send_page_header(req, "Factory Reset Complete", NULL, false);
+    snprintf(msgbuf, sizeof(msgbuf),
+        "<div class='card alert-warn'><h2>Factory Reset Complete</h2>"
+        "<p>All saved configuration has been erased from NVS. The bridge is rebooting into setup portal mode.</p>"
+        "<p>In ~20 seconds, join the open WiFi network <code>%s</code> and browse to "
+        "<code>http://" PORTAL_IP_STR "/</code>.</p></div></body></html>",
+        portal_ap);
+    httpd_resp_sendstr_chunk(req, msgbuf);
     httpd_resp_sendstr_chunk(req, NULL);
 
     vTaskDelay(pdMS_TO_TICKS(2000));
     esp_restart();
-
     return ESP_OK;
-}
-
-/* Lift WiFi power save for the upload, then restore it. Wrapping rather than
- * restoring at each of the inner handler's several exit paths, which is easy to
- * get wrong. On success the inner handler reboots, so the restore is skipped;
- * that is fine because a reboot re-applies the configured mode anyway. */
-static esp_err_t ota_post_handler(httpd_req_t *req)
-{
-    wifi_power_save_boost(true);
-    esp_err_t rc = ota_post_handler_inner(req);
-    wifi_power_save_boost(false);
-    return rc;
 }
 
 /* ═══════════════ LED Probe ═══════════════ */
 
-/* GET /led?gpio=48&ws=1&r=255&g=0&b=0   rebind and/or hold a colour
- * GET /led?auto=1                        resume the status pattern
- * GET /led                               report current binding
- *
- * Exists because these boards lose their serial console to USB host mode, so
- * finding which pin the LED actually sits on would otherwise cost a reflash
- * per guess. */
-static esp_err_t led_probe_handler(httpd_req_t *req)
+/* GET  /led                               report current binding (read-only)
+ * POST /led?gpio=48&ws=1&r=255&g=0&b=0    rebind and/or hold a colour
+ * POST /led?auto=1                        resume the status pattern and reset swept pins
+ * POST /led?restore=1                     restore saved LED configuration */
+static esp_err_t led_status_get_handler(httpd_req_t *req)
 {
+    set_no_cache(req);
+    char out[192];
+    snprintf(out, sizeof(out), "%s\n", led_status_info());
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, out);
+}
+
+static esp_err_t led_probe_post_handler(httpd_req_t *req)
+{
+    if (!check_same_origin(req)) {
+        return reject_cross_origin_text(req);
+    }
+    set_no_cache(req);
     char q[128] = {0};
     char v[16];
     bool acted = false;
 
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        if (httpd_query_key_value(q, "restore", v, sizeof(v)) == ESP_OK && strcmp(v, "1") == 0) {
+            esp_err_t err = led_status_apply(current_config->led_enabled,
+                                             current_config->led_gpio,
+                                             current_config->led_ws2812,
+                                             current_config->led_active_low);
+            char out[192];
+            snprintf(out, sizeof(out), "%s  [restored]\n", led_status_info());
+            if (err != ESP_OK) {
+                httpd_resp_set_status(req, "500 Internal Server Error");
+            }
+            httpd_resp_set_type(req, "text/plain");
+            return httpd_resp_sendstr(req, out);
+        }
+
         int gpio = -1;
         bool ws = true;
+        bool actlow = current_config->led_active_low;
 
         if (httpd_query_key_value(q, "ws", v, sizeof(v)) == ESP_OK) ws = (atoi(v) != 0);
+        if (httpd_query_key_value(q, "actlow", v, sizeof(v)) == ESP_OK) actlow = (atoi(v) != 0);
 
         if (httpd_query_key_value(q, "gpio", v, sizeof(v)) == ESP_OK) {
             gpio = atoi(v);
-            led_status_reinit(gpio, ws);
+            esp_err_t err = led_status_reinit_ex(gpio, ws, actlow);
+            if (err != ESP_OK) {
+                httpd_resp_set_status(req, "400 Bad Request");
+                httpd_resp_set_type(req, "text/plain");
+                return httpd_resp_sendstr(req, led_status_info());
+            }
             acted = true;
         }
 
@@ -1193,10 +1946,10 @@ esp_err_t http_server_start(app_config_t *config)
 
     httpd_config_t httpd_config = HTTPD_DEFAULT_CONFIG();
     httpd_config.stack_size = 8192;
-    /* Seven real routes plus the portal-mode catch-all. Leave headroom: exceeding
+    /* Ten real routes plus the portal-mode catch-all. Leave headroom: exceeding
        this makes httpd_register_uri_handler() fail at start-up, and the only
        symptom is one route quietly 404ing. */
-    httpd_config.max_uri_handlers = 12;
+    httpd_config.max_uri_handlers = 16;
     /* Generous socket timeouts, in seconds. A full OTA image is about 1MB and
        the upload competes with the USB host and MQTT tasks, so throughput can
        fall well below what a LAN transfer suggests. Anything tighter than this
@@ -1215,20 +1968,26 @@ esp_err_t http_server_start(app_config_t *config)
         return err;
     }
 
-    const httpd_uri_t root_uri   = { .uri = "/",       .method = HTTP_GET,  .handler = root_handler     };
-    const httpd_uri_t status_uri = { .uri = "/status",  .method = HTTP_GET,  .handler = status_handler   };
-    const httpd_uri_t save_uri   = { .uri = "/save",    .method = HTTP_POST, .handler = save_handler     };
-    const httpd_uri_t ota_uri    = { .uri = "/ota",     .method = HTTP_POST, .handler = ota_post_handler };
-    const httpd_uri_t led_uri    = { .uri = "/led",     .method = HTTP_GET,  .handler = led_probe_handler };
-    const httpd_uri_t hid_uri    = { .uri = "/hid",     .method = HTTP_GET,  .handler = hid_handler      };
-    const httpd_uri_t scan_uri   = { .uri = "/scan",    .method = HTTP_GET,  .handler = scan_handler     };
+    const httpd_uri_t root_uri    = { .uri = "/",       .method = HTTP_GET,  .handler = root_handler           };
+    const httpd_uri_t status_uri  = { .uri = "/status", .method = HTTP_GET,  .handler = status_handler         };
+    const httpd_uri_t save_uri    = { .uri = "/save",   .method = HTTP_POST, .handler = save_handler           };
+    const httpd_uri_t ota_uri     = { .uri = "/ota",    .method = HTTP_POST, .handler = ota_post_handler       };
+    const httpd_uri_t led_get_uri = { .uri = "/led",    .method = HTTP_GET,  .handler = led_status_get_handler };
+    const httpd_uri_t led_pst_uri = { .uri = "/led",    .method = HTTP_POST, .handler = led_probe_post_handler };
+    const httpd_uri_t reboot_uri  = { .uri = "/reboot", .method = HTTP_POST, .handler = reboot_handler         };
+    const httpd_uri_t reset_uri   = { .uri = "/reset",  .method = HTTP_POST, .handler = factory_reset_handler  };
+    const httpd_uri_t hid_uri     = { .uri = "/hid",    .method = HTTP_GET,  .handler = hid_handler            };
+    const httpd_uri_t scan_uri    = { .uri = "/scan",   .method = HTTP_GET,  .handler = scan_handler           };
 
     httpd_register_uri_handler(server, &root_uri);
     httpd_register_uri_handler(server, &status_uri);
     httpd_register_uri_handler(server, &hid_uri);
     httpd_register_uri_handler(server, &save_uri);
     httpd_register_uri_handler(server, &ota_uri);
-    httpd_register_uri_handler(server, &led_uri);
+    httpd_register_uri_handler(server, &led_get_uri);
+    httpd_register_uri_handler(server, &led_pst_uri);
+    httpd_register_uri_handler(server, &reboot_uri);
+    httpd_register_uri_handler(server, &reset_uri);
     httpd_register_uri_handler(server, &scan_uri);
 
     /* Captive-portal catch-all, registered LAST so the real routes win, and only

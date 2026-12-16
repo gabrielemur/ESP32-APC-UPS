@@ -11,6 +11,7 @@ Plug an ESP32-S3 into your UPS via USB OTG, connect to its setup Wi-Fi portal on
 ## Table of Contents
 
 - [Features](#features)
+- [Screenshots](#screenshots)
 - [Supported Boards & Unified Single Build](#supported-boards--unified-single-build)
 - [Which Firmware File Should I Use? (`-factory.bin` vs `-ota.bin`)](#which-firmware-file-should-i-use--factorybin-vs--otabin)
 - [Wiring & Powering](#wiring--powering)
@@ -34,14 +35,26 @@ Plug an ESP32-S3 into your UPS via USB OTG, connect to its setup Wi-Fi portal on
 - **On-device HID Report Descriptor Parser** (`hid_pdc` + `ups_map`): parses the UPS HID descriptor at enumeration, verifies Usage Page `0x84` (Power Device Class), derives Feature report IDs dynamically, and runs in shadow mode for `/hid` diagnostics.
 - **Home Assistant MQTT Auto-Discovery**: publishes 28 sensor entities automatically, re-publishing discovery once USB identity strings (`manufacturer` / `model`) are read or after MQTT reconnects.
 - **Non-fatal MQTT Handling**: if the MQTT broker URL is blank or invalid, the board logs a warning and keeps the Web UI (`/`, `/status`, `/ota`) and USB Host running instead of boot-looping.
-- **Captive Portal Setup**: boots into an open SoftAP (`APC-XXXX`) with DNS hijack (`192.168.4.1`) when unconfigured or if the saved Wi-Fi cannot be reached at boot (`WIFI_MAX_RETRY = 10`). After the first successful Wi-Fi connection, reconnects run indefinitely with `1s`–`60s` exponential backoff.
+- **Captive Portal Setup & Recovery**: boots into an open SoftAP (`APC-XXXX`) with DNS hijack (`192.168.4.1`) when unconfigured or if the saved Wi-Fi cannot be reached at boot (`WIFI_MAX_RETRY = 10` spaced by 2 s). If already provisioned, an idle fallback portal with no connected client reboots after 5 minutes to retry the saved network; once joined, reconnects run indefinitely with `1s`–`60s` exponential backoff.
 - **Web UI & Diagnostics**:
-  - `/` — Wi-Fi, MQTT, Device Identity, Publish Interval, **Status LED** (board presets + custom GPIO), and OTA Firmware Update
-  - `/status` — live UPS metrics, active firmware version/OTA slot (`ota_0`/`ota_1`, `pending verify`), connection state, and 80-line serial log ring buffer
+  - `/` — Wi-Fi (with on-demand scan in STA mode), MQTT & Telemetry, Device Identity, **Status LED** (board presets, custom GPIO & live 3s test), Advanced Options (**WiFi Power Save**), OTA Firmware Update, and System Maintenance (**Reboot** / **Factory Reset**)
+  - `/status` — live UPS metrics, active firmware version/OTA slot (`ota_0`/`ota_1`, `pending verify`), connection state (IP, RSSI, MQTT, WiFi Power Save), and 80-line serial log ring buffer
   - `/hid` — raw HID report descriptor, live reports, parsed field table, and shadow decode diff
-  - `/led` — runtime status LED pin/color probe and safe GPIO sweep
+  - `/led` — read-only current LED status (`GET`) and runtime pin/color probe & safe GPIO sweep (`POST`)
 - **A/B OTA Updates with Automatic Rollback**: dual OTA partitions (`ota_0` / `ota_1`) with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`, 15-second post-boot verification, and automatic rollback if Wi-Fi or HTTP fails to initialize.
-- **Persistent NVS Storage**: Wi-Fi, MQTT, identity, and Status LED settings survive OTA updates.
+- **Persistent NVS Storage**: Wi-Fi, MQTT, identity, Status LED, and Wi-Fi Power Save settings survive OTA updates.
+
+---
+
+## Screenshots
+
+| Web Configuration UI (`/`) | Live Status & Serial Logs (`/status`) |
+|---|---|
+| ![Web Configuration UI](docs/images/web-ui.png) | ![Live Status and Serial Logs](docs/images/status-page.png) |
+
+| Home Assistant Auto-Discovery |
+|---|
+| ![Home Assistant MQTT Entities](docs/images/home-assistant.png) |
 
 ---
 
@@ -50,7 +63,7 @@ Plug an ESP32-S3 into your UPS via USB OTG, connect to its setup Wi-Fi portal on
 ### Why one binary works on every ESP32-S3 board
 
 - **Fixed USB OTG pins**: on all ESP32-S3 chips, USB OTG is routed to `GPIO19` (D-) and `GPIO20` (D+).
-- **4 MB Flash layout (DIO)**: [sdkconfig.defaults](file:///root/controller_APC/sdkconfig.defaults) targets a **4 MB** partition table ([partitions.csv](file:///root/controller_APC/partitions.csv)) ending at `0x3E0000`. Boards with larger flash (8 MB `N8R8` or 16 MB `N16R8`) run the exact same image without modification.
+- **4 MB Flash layout (DIO)**: [sdkconfig.defaults](sdkconfig.defaults) targets a **4 MB** partition table ([partitions.csv](partitions.csv)) ending at `0x3E0000`. Boards with larger flash (8 MB `N8R8` or 16 MB `N16R8`) run the exact same image without modification.
 - **PSRAM disabled & protected**: the firmware does not require PSRAM, so PSRAM is kept disabled to stay compatible with PSRAM-less boards (e.g., SuperMini, S3-Zero). At runtime, `led_status_pin_is_safe()` blocks `GPIO33..37` (used by Octal PSRAM/Flash on N8R8/N16R8 modules) alongside strapping (`0, 3, 45, 46`), USB (`19, 20`), SPI flash (`26..32`), and UART0 (`43, 44`).
 - **Runtime Status LED selection**: defaults to **WS2812 on `GPIO48`**, and can be changed in the Web UI (`/` -> **Status LED**) and saved in NVS.
 
@@ -89,7 +102,10 @@ Each release publishes two binaries (plus `SHA256SUMS.txt`). Choosing the right 
 
 ### Commands
 
-**First installation / USB flash (`-factory.bin`):**
+**First installation / Browser Web Flasher or USB (`-factory.bin`):**
+
+- **Browser (no tools required)**: open the Web Flasher ([docs/flasher/index.html](docs/flasher/index.html), published on GitHub Pages at [gmg-design.github.io/esp-apc](https://gmg-design.github.io/esp-apc/)) in desktop Chrome or Edge, plug in the USB port, and flash directly via Web Serial, **or**
+- **Command line (`esptool.py`)**:
 
 ```bash
 esptool.py --chip esp32s3 -b 460800 write_flash 0x0 esp-apc-<version>-factory.bin
@@ -127,7 +143,7 @@ curl -X POST --data-binary @esp-apc-<version>-ota.bin http://<device-ip>/ota
 
 ## Quick Start
 
-1. Flash **`esp-apc-<version>-factory.bin`** at offset `0x0` over USB.
+1. Flash **`esp-apc-<version>-factory.bin`** at offset `0x0` via the Web Flasher or `esptool.py`.
 2. On first boot (no saved Wi-Fi SSID in NVS), the board raises an open SoftAP named **`APC-XXXX`** (last two bytes of its MAC address).
 3. Join `APC-XXXX` from a phone or PC. The captive portal opens automatically, or browse to **`http://192.168.4.1/`**.
 4. Configure your **Wi-Fi**, **MQTT Broker URL** (e.g., `mqtt://192.168.1.100`), optional **Device Identity**, and **Status LED** preset for your board, then click **Save & Reboot**.
@@ -148,7 +164,9 @@ Settings are stored in NVS and survive OTA updates:
 | **Friendly Name** | Home Assistant device name (blank = `APC UPS (MAC)`) |
 | **Device ID Slug** | MQTT device ID `apc_ups_<slug>` (blank = MAC address) |
 | **Publish Interval** | `5` to `300` seconds (default `60`) |
-| **Status LED** | Board presets (`GPIO 48`, `GPIO 38`, `GPIO 21`, `Disabled`, `Custom`), driver mode (`WS2812 RGB`, `Plain GPIO active high/low`, `Disabled`), and safe GPIO validation |
+| **Status LED** | Board presets (`GPIO 48`, `GPIO 38`, `GPIO 21`, `Disabled`, `Custom`), driver mode (`WS2812 RGB`, `Plain GPIO active high/low`, `Disabled`), live 3s test, and safe GPIO validation |
+| **WiFi Power Save** | Under **Advanced Options**: keep `MIN_MODEM` (automatically boosted during OTA) or disable permanently (`WIFI_PS_NONE`) for lower latency |
+| **System Maintenance** | **Reboot Device** or **Factory Reset** (erases NVS `config` namespace and reboots into `APC-XXXX` setup portal) |
 
 ### Compile-time Defaults (`menuconfig` / `sdkconfig.local.defaults`)
 
@@ -190,7 +208,7 @@ Outputs:
 - `build/merged.bin` -> **factory image** (flash at `0x0`)
 - `build/apc_usb_mqtt_bridge.bin` -> **OTA image** (upload to `/ota`)
 
-Versioning in [main/version.h](file:///root/controller_APC/main/version.h) uses CalVer with `-gmg` suffix (e.g., `2026.12.0-beta1-gmg`, `2026.12.0-gmg`), extracted automatically by [CMakeLists.txt](file:///root/controller_APC/CMakeLists.txt) into `PROJECT_VER`.
+Versioning in [main/version.h](main/version.h) uses CalVer with `-gmg` suffix (e.g., `2026.12.0-gmg`), extracted automatically by [CMakeLists.txt](CMakeLists.txt) into `PROJECT_VER`.
 
 ### Host-side Unit Tests & HID Capture Replay
 
@@ -273,13 +291,16 @@ Discovery configs are published under `homeassistant/sensor/<device_id>/<entity>
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/` | `GET` | Configuration UI (Wi-Fi, MQTT, Identity, Interval, Status LED, OTA) |
+| `/` | `GET` | Configuration UI (Wi-Fi, MQTT, Identity, Interval, Status LED, Advanced Options, OTA, Maintenance) |
 | `/status` | `GET` | Live UPS metrics, firmware/OTA slot state, connection info, and 80-line log ring |
 | `/hid` | `GET` | Plain-text raw HID descriptor, last reports, parsed fields, and shadow decode diff |
-| `/scan` | `GET` | Cached Wi-Fi scan JSON (captured before SoftAP start) |
-| `/led` | `GET` | Runtime LED pin/color probe (`?gpio=48&ws=1&r=255&g=0&b=0`, `?auto=1`, `?from=1&to=18`) |
+| `/scan` | `GET` | Wi-Fi scan JSON (`[{"s":"...","r":RSSI,"o":open}]`; `?refresh=1` scans in STA mode only) |
+| `/led` | `GET` | Read-only status of the active Status LED binding |
+| `/led` | `POST` | Runtime LED pin/color probe (`?gpio=48&ws=1&r=255&g=106&b=0`, `?auto=1`, `?restore=1`, `?from=1&to=18`) |
 | `/save` | `POST` | Validate and save configuration to NVS, then reboot |
 | `/ota` | `POST` | Flash `-ota.bin` to the inactive OTA partition, mark pending verify, and reboot |
+| `/reboot` | `POST` | Reboot the device without modifying saved NVS settings |
+| `/reset` | `POST` | Factory reset (`confirm=1`): erase NVS `config` namespace and reboot into SoftAP portal |
 
 ---
 
@@ -289,7 +310,7 @@ Discovery configs are published under `homeassistant/sensor/<device_id>/<entity>
 
 1. **`usb_host` (`usb_host_task`)**: handles USB Host library & client events, fetches the HID report descriptor and USB identity strings, reads interrupt IN reports (`EP 0x81`), and polls Feature reports (`EP 0x00`).
 2. **`mqtt_publish` (`mqtt_publish_task`)**: publishes Home Assistant discovery payloads on connect / reconnect / USB identity discovery, then publishes `ups_metrics_t` snapshots at `publish_interval_ms`.
-3. **`httpd` (`http_server_start`)**: serves `/`, `/status`, `/hid`, `/scan`, `/led`, `/save`, and `/ota` (plus `/*` -> `302` captive-portal redirect in AP mode).
+3. **`httpd` (`http_server_start`)**: serves `/`, `/status`, `/hid`, `/scan`, `/led`, `/save`, `/ota`, `/reboot`, and `/reset` (plus `/*` -> `302` captive-portal redirect in AP mode).
 4. **`dns_hijack` (`dns_hijack_task`)**: active only in SoftAP portal mode; answers DNS `A` queries with `192.168.4.1`.
 5. **`led_status` (`led_task`)**: drives the configured WS2812 or plain GPIO LED (`WIFI_DOWN` blinking red, `WIFI_UP` solid red).
 
@@ -303,12 +324,12 @@ boot (10s USB-Serial/JTAG flash window)
         +-- no  --> SoftAP portal ("APC-XXXX", DNS hijack, http://192.168.4.1/)
         |           (if OTA pending verify: confirmed once portal httpd starts)
         |
-        +-- yes --> STA connect (WIFI_MAX_RETRY = 10 attempts)
+        +-- yes --> STA connect (WIFI_MAX_RETRY = 10 attempts, 2s delay)
                       |
                       +-- joined  --> HTTP server + MQTT (optional) + USB Host
                       |               (if OTA pending verify: confirm after 15s, else rollback)
                       +-- failed  --> if OTA pending verify: rollback & reboot
-                                      else: SoftAP portal
+                                      else: SoftAP portal (reboots after 5m idle to retry Wi-Fi)
 ```
 
 ### HID Data Flow
@@ -325,7 +346,7 @@ UPS (USB Device)
 
 - **Shadow mode**: MQTT currently publishes metrics from `apc_hid_parser.c` (APC report IDs), while `hid_pdc` + `ups_map` run in shadow mode on `/hid`.
 - **Input frequency & output voltage**: disabled in `main.c` because tested line-interactive APC models report `0 Hz` / do not measure output voltage separately.
-- **No Web UI authentication**: `/`, `/save`, `/ota`, and `/led` are unauthenticated on the local network.
+- **No Web UI authentication**: `/`, `/save`, `/ota`, `/led`, `/reboot`, and `/reset` are unauthenticated on the local network (mutating `POST` routes enforce same-origin checks when a browser `Origin` header is present).
 
 ---
 

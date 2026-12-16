@@ -1,5 +1,37 @@
 # Changelog
 
+## v2026.12.0-gmg
+
+*2026-12-16 — First stable main release (fork `gmg-design/esp-apc`, unified ESP32-S3 build)*
+
+### Web UI Redesign & Features (GMG Design Dark Navy)
+- **Unified GMG Design styling** (`web_theme.h`, `http_server.c`): redesigned `/`, `/status`, `/save`, `/reboot`, and `/reset` pages with the Dark Navy palette (`#07142B` / `#091B3A`), electric blue & orange accents, inline GMG SVG logo and favicon, and unified navigation bar (`Config`, `Status & Logs`, `Raw HID`).
+- **Live status strip & OTA guard banner** (`http_server.c`): added top status pills on `/` showing Wi-Fi IP / Setup Portal state, MQTT status (`Connected` / `Disabled` / `Disconnected`), and USB UPS connection, plus an **OTA Verification Pending** alert during the 15-second post-OTA health window.
+- **Wi-Fi STA on-demand scan & password controls** (`http_server.c`, `wifi_manager.c`): added a `Scan` button on `/` in STA mode (`GET /scan?refresh=1`) returning sorted JSON objects with RSSI (dBm) and security flag (`[{"s":"...","r":-54,"o":false}]`), password `Show`/`Hide` toggles, and `Clear the saved password` checkboxes for both Wi-Fi and MQTT credentials.
+- **Device Identity live preview** (`http_server.c`): displays hardware MAC address and updates the resulting Home Assistant MQTT Device ID (`apc_ups_<slug>`) live as you type.
+- **Status LED live test & restore** (`http_server.c`, `led_status.c`): added a **Test LED (3s)** button next to the GPIO field calling `POST /led?gpio=...&ws=...&actlow=...&r=255&g=106&b=0` followed automatically by `POST /led?restore=1` to restore the saved LED state (`led_status_apply()`).
+- **Advanced Options (`wifi_ps_none`)** (`http_server.c`, `wifi_manager.c`, `main.c`): added a collapsible **Advanced Options** section to persist permanent Wi-Fi power-save disable (`wifi_ps_none` in NVS) instead of only Kconfig compile-time selection, surfaced on `/status`.
+- **Firmware Update guard & System Maintenance** (`http_server.c`): added client-side blocking of `*-factory.bin` / `*-merged.bin` uploads on `/ota`, XHR upload progress bar, OTA slot capacity readout (`~1920 KB`), and a **System Maintenance** card offering **Reboot Device** (`POST /reboot`) and double-confirmed **Factory Reset** (`POST /reset` erasing the NVS `config` namespace and rebooting into `APC-XXXX`).
+- **Enriched `/status` telemetry & connection view** (`http_server.c`, `wifi_manager.c`): displays running OTA partition label & pending-verify state, connected SSID + RSSI (dBm) + IP address, MQTT broker connection status, USB UPS status, active LED driver/pin summary, Wi-Fi Power Save mode, publish interval, and the 80-line serial log ring.
+
+### Web UI Security & Hardening
+- **Read-only `GET /led` & safe sweep bounds** (`http_server.c`, `led_status.c`): split `/led` into read-only `GET /led` and mutating `POST /led`, added `s_swept_mask` / `reset_swept_pins_locked()` cleanup after GPIO sweeps, and clamped sweep pin ranges to `0..48`.
+- **Same-origin CSRF protection & HTTP hygiene** (`http_server.c`): added `check_same_origin()` (`Origin` vs `Host` validation) across mutating `POST` routes (`/save`, `/ota`, `/reboot`, `/reset`, `/led`), sent `Connection: close` cleanly on early POST rejections (`send_save_error()`), and enforced strict server-side form & password clearing validation.
+
+### Wi-Fi Recovery & HID Polling
+- **Spaced boot retries & idle fallback portal recovery** (`wifi_manager.c`, `main.c`): added a 2-second delay (`WIFI_BOOT_RETRY_DELAY_MS`) between boot-time STA retry attempts, active portal client counting (`wifi_portal_client_count()`), and automatic reboot after 5 minutes idle when an already-provisioned board lands in fallback portal mode (e.g., after a router outage).
+- **Wi-Fi scan mutex & credential precision** (`wifi_manager.c`): protected `s_scan_json` (`2048` B) with `s_scan_mutex` (`wifi_scan_json_copy()`) and copied exact 32-byte SSID / 64-byte passphrase slices (`strnlen` + `memcpy`).
+- **Configurable HID Feature polling interval** (`usb_host_manager.c`, `Kconfig.projbuild`): updated `usb_host_task()` to schedule Feature report polling accurately via `esp_timer_get_time()` every `CONFIG_UPS_POLL_INTERVAL_MS`.
+
+### Web Flasher & Documentation
+- **GMG-themed Web Flasher** (`docs/flasher/index.html`, `.github/workflows/pages.yml`): updated the ESP Web Tools browser flasher with the Dark Navy GMG theme, unified single-build board documentation (`N16R8`, `N8R8 / DevKitC-1`, `SuperMini`, `S3-Zero`), `firmware/manifest.json` target, USB-C dual/single-port instructions, and MIT attribution.
+- **Updated README & screenshots** (`README.md`, `docs/images/web-ui.png`, `docs/images/status-page.png`): added a Screenshots section with refreshed `v2026.12.0-gmg` captures and fixed relative repository links.
+
+### Build Artifacts (`2026.12.0-gmg`, ESP32-S3 4 MB A/B OTA)
+- **`esp-apc-2026.12.0-gmg-factory.bin`** (first USB install / full flash at `0x0`, includes rollback-enabled bootloader + A/B partition table + app): `1,241,760 B` (`0x12f2a0`) — SHA-256 `8a838494af26d7c7ef5df98ef19096f0b51a38780ffdbf995a9ec1b5bf033622`
+- **`esp-apc-2026.12.0-gmg-ota.bin`** (OTA app update via Web UI / `curl`): `1,110,688 B` (`0x10f2a0`, 44% free in `0x1e0000` OTA slot) — SHA-256 `f5e299c4b2f19279190bc51085c82949d644e85019da834e8ad66812ba0b4f11`
+- **`SHA256SUMS.txt`**: SHA-256 checksums for both binaries
+
 ## v2026.12.0-beta1-gmg
 
 *2026-12-15 — Beta pre-release (fork `gmg-design/esp-apc`, unified ESP32-S3 build)*

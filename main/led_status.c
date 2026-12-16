@@ -33,9 +33,21 @@ static char s_info[128]  = "uninitialised";
  * LED task is mid-refresh; without this the handle is freed underneath it and
  * the httpd worker wedges. */
 static SemaphoreHandle_t s_lock = NULL;
+static uint64_t s_swept_mask = 0;
 
 #define LED_LOCK()   do { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); } while (0)
 #define LED_UNLOCK() do { if (s_lock) xSemaphoreGive(s_lock); } while (0)
+
+static void reset_swept_pins_locked(void)
+{
+    if (s_swept_mask == 0) return;
+    for (int p = 0; p <= 48; p++) {
+        if ((s_swept_mask & (1ULL << p)) && p != s_gpio && led_status_pin_is_safe(p)) {
+            gpio_reset_pin(p);
+        }
+    }
+    s_swept_mask = 0;
+}
 
 static void led_write_rgb_locked(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -208,20 +220,57 @@ void led_status_set(led_state_t state)
     s_state = state;
 }
 
+esp_err_t led_status_reinit_ex(int gpio, bool ws2812, bool active_low)
+{
+    return led_hw_init(gpio, ws2812, active_low);
+}
+
 esp_err_t led_status_reinit(int gpio, bool ws2812)
 {
-    return led_hw_init(gpio, ws2812, s_active_low);
+    return led_status_reinit_ex(gpio, ws2812, s_active_low);
+}
+
+esp_err_t led_status_apply(bool enabled, int gpio, bool ws2812, bool active_low)
+{
+    LED_LOCK();
+    s_test_mode = false;
+    reset_swept_pins_locked();
+    if (enabled) {
+        LED_UNLOCK();
+        return led_hw_init(gpio, ws2812, active_low);
+    }
+
+    if (s_strip) {
+        led_strip_del(s_strip);
+        s_strip = NULL;
+    }
+    if (s_gpio >= 0 && led_status_pin_is_safe(s_gpio)) {
+        gpio_reset_pin(s_gpio);
+    }
+    s_enabled    = false;
+    s_gpio       = -1;
+    s_ws2812     = ws2812;
+    s_active_low = active_low;
+    snprintf(s_info, sizeof(s_info), "disabled");
+    LED_UNLOCK();
+
+    ESP_LOGI(TAG, "💡 Status LED: disabled");
+    return ESP_OK;
 }
 
 void led_status_test(uint8_t r, uint8_t g, uint8_t b)
 {
     s_test_r = r; s_test_g = g; s_test_b = b;
     s_test_mode = true;
+    led_write_rgb(r, g, b);
 }
 
 void led_status_auto(void)
 {
+    LED_LOCK();
     s_test_mode = false;
+    reset_swept_pins_locked();
+    LED_UNLOCK();
 }
 
 const char *led_status_info(void)
@@ -252,6 +301,8 @@ static char s_sweep[256];
 const char *led_status_sweep(int from, int to, int level)
 {
     if (from > to) { int t = from; from = to; to = t; }
+    if (from < 0)  from = 0;
+    if (to   > 48) to   = 48;
 
     /* The status LED task would fight us for its own pin. */
     s_test_mode = true;
@@ -260,6 +311,7 @@ const char *led_status_sweep(int from, int to, int level)
     char list[192] = {0};
     size_t used = 0;
 
+    LED_LOCK();
     for (int p = from; p <= to; p++) {
         if (!led_status_pin_is_safe(p)) continue;
         if (p == s_gpio && s_ws2812) continue;   /* leave the RMT pin bound */
@@ -273,6 +325,7 @@ const char *led_status_sweep(int from, int to, int level)
         };
         if (gpio_config(&io) != ESP_OK) continue;
         gpio_set_level(p, level ? 1 : 0);
+        s_swept_mask |= (1ULL << p);
 
         n++;
         if (used < sizeof(list) - 8) {
@@ -283,6 +336,7 @@ const char *led_status_sweep(int from, int to, int level)
             }
         }
     }
+    LED_UNLOCK();
 
     snprintf(s_sweep, sizeof(s_sweep), "drove %d pin(s) %s in [%d..%d]: %s\n",
              n, level ? "HIGH" : "LOW", from, to, list);

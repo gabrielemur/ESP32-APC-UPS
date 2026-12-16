@@ -35,21 +35,27 @@ esp_err_t wifi_start_portal(void);
  * Costs roughly 40-80mA while boosted, so keep the window short and always
  * pair the calls. */
 void wifi_power_save_boost(bool on);
+void wifi_set_ps_none(bool disable_ps);
 
 bool        wifi_is_connected(void);
 bool        wifi_portal_active(void);
+int         wifi_portal_client_count(void);
 const char *wifi_portal_ssid(void);
+bool        wifi_get_ip_str(char *buf, size_t buf_size);
+bool        wifi_get_rssi(int *rssi_out);
 
-/* Nearby networks as a JSON array of SSID strings, strongest first, one entry per
- * name: ["home","home-guest","neighbour"]. Never NULL; "[]" if the scan found
- * nothing or could not run.
+/* Nearby networks as a JSON array of objects, strongest first, one entry per
+ * SSID: [{"s":"home","r":-54,"o":false},...] where s=SSID, r=RSSI (dBm),
+ * o=open network. Never NULL; "[]" if the scan found nothing or could not run.
  *
- * The list is captured ONCE by wifi_start_portal(), before the SoftAP begins
- * serving, and this only hands back that cached string. Scanning on demand while
- * the portal is up is the thing to avoid: the radio is shared, so a live scan
- * pulls the AP off its channel for seconds and drops the very client that asked
- * for it. Scan first, serve second. */
+ * In portal mode the list is captured ONCE by wifi_start_portal(), before the
+ * SoftAP begins serving, and this only hands back that cached string. Scanning
+ * on demand while the portal is up is avoided because the shared radio would
+ * leave the AP channel and drop the client. In STA mode, wifi_scan_now()
+ * refreshes the cache on demand. */
 const char *wifi_scan_json(void);
+void        wifi_scan_json_copy(char *dst, size_t dst_size);
+esp_err_t   wifi_scan_now(void);
 
 /* Kept for source compatibility: init + connect in one call. */
 esp_err_t wifi_init_sta(const char *ssid, const char *password);

@@ -20,6 +20,8 @@ bool      led_status_pin_is_safe(int gpio);
 
 /* Runtime probing. */
 esp_err_t   led_status_reinit(int gpio, bool ws2812);  /* rebind to another pin */
+esp_err_t   led_status_reinit_ex(int gpio, bool ws2812, bool active_low);
+esp_err_t   led_status_apply(bool enabled, int gpio, bool ws2812, bool active_low);
 void        led_status_test(uint8_t r, uint8_t g, uint8_t b); /* hold a colour */
 void        led_status_auto(void);                     /* resume the state machine */
 const char *led_status_info(void);                     /* pin, driver, last error */

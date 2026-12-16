@@ -20,6 +20,8 @@ typedef struct {
     int8_t led_gpio;
     bool   led_ws2812;
     bool   led_active_low;
+    /* Runtime WiFi power save override (true = WIFI_PS_NONE permanently) */
+    bool   wifi_ps_none;
     /* false = nothing was ever saved to NVS, so we boot straight into the
      * SoftAP config portal instead of trying the Kconfig-compiled SSID. */
     bool provisioned;

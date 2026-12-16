@@ -2,7 +2,7 @@
 
 ## v2026.12.0-gmg
 
-*2026-12-16 — First stable main release (fork `gmg-design/esp-apc`, unified ESP32-S3 build)*
+*2026-12-16 — First stable main release (fork `gmg-design/ESP32-APC-UPS`, unified ESP32-S3 build)*
 
 ### Web UI Redesign & Features (GMG Design Dark Navy)
 - **Unified GMG Design styling** (`web_theme.h`, `http_server.c`): redesigned `/`, `/status`, `/save`, `/reboot`, and `/reset` pages with the Dark Navy palette (`#07142B` / `#091B3A`), electric blue & orange accents, inline GMG SVG logo and favicon, and unified navigation bar (`Config`, `Status & Logs`, `Raw HID`).
@@ -34,7 +34,7 @@
 
 ## v2026.12.0-beta1-gmg
 
-*2026-12-15 — Beta pre-release (fork `gmg-design/esp-apc`, unified ESP32-S3 build)*
+*2026-12-15 — Beta pre-release (fork `gmg-design/ESP32-APC-UPS`, unified ESP32-S3 build)*
 
 ### Unified Single-Build Support (ESP32-S3 N16R8, SuperMini, DevKitC-1, S3-Zero)
 - **Runtime Status LED configuration in NVS & Web UI** (`led_status.c`, `http_server.c`, `main.c`): added `led_enabled`, `led_gpio`, `led_ws2812`, and `led_active_low` persisted in NVS (`led_en`, `led_gpio`, `led_ws`, `led_actlow`) with a **Status LED** card on `/` offering board presets (`GPIO 48 — N16R8 / N8R8 / SuperMini`, `GPIO 38 — DevKitC v1.1`, `GPIO 21 — ESP32-S3-Zero`, `Disabled`, `Custom...`) and driver mode selection (`WS2812 RGB`, `Plain GPIO active high/low`, `Disabled`).

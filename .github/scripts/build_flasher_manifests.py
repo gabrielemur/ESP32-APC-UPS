@@ -32,7 +32,7 @@ def main(argv: list[str]) -> int:
 
     for manifest_name, label in MANIFEST_NAMES:
         manifest = {
-            "name": f"esp-apc ({label})",
+            "name": f"ESP32 - APC UPS ({label})",
             "version": version,
             "new_install_prompt_erase": True,
             "builds": [

@@ -1,4 +1,4 @@
-# esp-apc
+# ESP32 - APC UPS
 
 **Unified ESP32-S3 USB HID-to-MQTT bridge for APC UPS units and Home Assistant — no NUT, no `apcupsd`, no host PC required.**
 
@@ -104,7 +104,7 @@ Each release publishes two binaries (plus `SHA256SUMS.txt`). Choosing the right 
 
 **First installation / Browser Web Flasher or USB (`-factory.bin`):**
 
-- **Browser (no tools required)**: open the Web Flasher ([docs/flasher/index.html](docs/flasher/index.html), published on GitHub Pages at [gmg-design.github.io/esp-apc](https://gmg-design.github.io/esp-apc/)) in desktop Chrome or Edge, plug in the USB port, and flash directly via Web Serial, **or**
+- **Browser (no tools required)**: open the Web Flasher ([docs/flasher/index.html](docs/flasher/index.html), published on GitHub Pages at [gmg-design.github.io/ESP32-APC-UPS](https://gmg-design.github.io/ESP32-APC-UPS/)) in desktop Chrome or Edge, plug in the USB port, and flash directly via Web Serial, **or**
 - **Command line (`esptool.py`)**:
 
 ```bash
@@ -196,8 +196,8 @@ Requires **ESP-IDF v5.3 or later** (tested & CI-built on **`v5.3.4`**).
 ### Unified Firmware Build
 
 ```bash
-git clone https://github.com/gmg-design/esp-apc.git
-cd esp-apc
+git clone https://github.com/gmg-design/ESP32-APC-UPS.git
+cd ESP32-APC-UPS
 source /path/to/esp-idf/export.sh
 
 idf.py -B build -DSDKCONFIG=build/sdkconfig -DSDKCONFIG_DEFAULTS="sdkconfig.defaults" build

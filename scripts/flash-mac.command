@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Flash hms-esp-apc onto an ESP32-S3 N8R8 board, from a Mac, with nothing
+# Flash ESP32 - APC UPS onto an ESP32-S3 board, from a Mac, with nothing
 # installed beforehand.
 #
 # Double-click this file in Finder, or run it from a terminal:
@@ -53,12 +53,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_DIR"
 
-[ -f main/version.h ] || die "This script is not inside the hms-esp-apc project." \
+[ -f main/version.h ] || die "This script is not inside the ESP32 - APC UPS project." \
     "Expected to find main/version.h next to it, in $REPO_DIR"
 
 VERSION="$(sed -n 's/.*HMS_ESP_APC_VERSION "\([^"]*\)".*/\1/p' main/version.h)"
 
-printf '\n%s  hms-esp-apc  v%s  —  ESP32-S3 N8R8 flasher%s\n' "$BOLD" "$VERSION" "$OFF"
+printf '\n%s  ESP32 - APC UPS  v%s  —  ESP32-S3 flasher%s\n' "$BOLD" "$VERSION" "$OFF"
 printf '%s  %s%s\n' "$DIM" "$REPO_DIR" "$OFF"
 
 [ "$(uname -s)" = "Darwin" ] || die "This script only runs on a Mac."

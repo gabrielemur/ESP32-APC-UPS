@@ -1,6 +1,6 @@
 <!doctype html>
 <!--
-  Web flasher for esp-apc (gmg-design/esp-apc).
+  Web flasher for ESP32 - APC UPS (gmg-design/ESP32-APC-UPS).
 
   This page is not served from the repository. .github/workflows/pages.yml
   copies it to the Pages site, fills in the __VERSION__ placeholders below, and
@@ -16,8 +16,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>APC UPS Web Flasher</title>
-<meta name="description" content="Flash the unified esp-apc USB HID-to-MQTT UPS bridge firmware onto an ESP32-S3 from your browser.">
+<title>ESP32 - APC UPS — Web Flasher</title>
+<meta name="description" content="Flash the unified ESP32 - APC UPS USB HID-to-MQTT bridge firmware onto an ESP32-S3 from your browser.">
 <!-- Inline GMG favicon so the page stays a single file and never 404s. -->
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23091B3A' stroke='%230088FF' stroke-width='2'/%3E%3Cpolygon points='16,7 24,11.5 24,15 16,11.5' fill='%230088FF'/%3E%3Cpolygon points='10,16 16,20 22,16 22,20.5 16,24.5 10,20.5' fill='%23FF6A00'/%3E%3Ccircle cx='9.5' cy='12.5' r='1.8' fill='none' stroke='%2338B6FF' stroke-width='1.5'/%3E%3C/svg%3E">
 <style>
@@ -448,9 +448,9 @@
       </g>
     </svg>
     <div class="hdr-txt">
-      <h1>APC UPS Web Flasher</h1>
+      <h1>ESP32 - APC UPS</h1>
       <div class="sub">
-        <span>ESP32-S3 USB HID &rarr; MQTT</span>
+        <span>Web Flasher &middot; ESP32-S3 USB HID &rarr; MQTT</span>
         <span class="ver">v__VERSION__</span>
       </div>
     </div>
@@ -499,7 +499,7 @@
 
     <div class="flash-actions">
       <a class="btn-link btn-sec" href="firmware/esp-apc-__VERSION__-factory.bin" download>Download -factory.bin</a>
-      <a class="btn-link btn-sec" href="https://github.com/gmg-design/esp-apc/releases/tag/v__VERSION__">Release Notes (v__VERSION__)</a>
+      <a class="btn-link btn-sec" href="https://github.com/gmg-design/ESP32-APC-UPS/releases/tag/v__VERSION__">Release Notes (v__VERSION__)</a>
     </div>
 
     <div class="callout">
@@ -638,7 +638,7 @@
     <details>
       <summary>Building or flashing from source</summary>
       <p>
-        See <a href="https://github.com/gmg-design/esp-apc#building-from-source">Building from Source</a>
+        See <a href="https://github.com/gmg-design/ESP32-APC-UPS#building-from-source">Building from Source</a>
         in the repository for ESP-IDF v5.3.4 build instructions, or flash the unified image locally with:
       </p>
       <pre>esptool.py --chip esp32s3 -b 460800 write_flash 0x0 esp-apc-__VERSION__-factory.bin</pre>
@@ -647,9 +647,9 @@
 
   <footer>
     <p>
-      <strong>esp-apc v__VERSION__</strong> &middot;
-      <a href="https://github.com/gmg-design/esp-apc">GitHub Repository</a> &middot;
-      <a href="https://github.com/gmg-design/esp-apc/releases/tag/v__VERSION__">Release Notes</a> &middot;
+      <strong>ESP32 - APC UPS v__VERSION__</strong> &middot;
+      <a href="https://github.com/gmg-design/ESP32-APC-UPS">GitHub Repository</a> &middot;
+      <a href="https://github.com/gmg-design/ESP32-APC-UPS/releases/tag/v__VERSION__">Release Notes</a> &middot;
       MIT License &middot; Forked from
       <a href="https://github.com/hms-homelab/hms-esp-apc">hms-homelab/hms-esp-apc</a>
       (Copyright (c) 2025 hms-homelab)

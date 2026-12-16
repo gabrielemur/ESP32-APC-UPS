@@ -1,5 +1,5 @@
 # Publishes the browser-based flasher at
-#   https://gmg-design.github.io/esp-apc/
+#   https://gmg-design.github.io/ESP32-APC-UPS/
 #
 # Runs after a release is published, so the page always offers whatever the
 # newest release contains. It never builds firmware: it takes the unified factory image

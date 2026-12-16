@@ -16,7 +16,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Flash esp-apc — Unified ESP32-S3 Firmware</title>
+<title>APC UPS Web Flasher</title>
 <meta name="description" content="Flash the unified esp-apc USB HID-to-MQTT UPS bridge firmware onto an ESP32-S3 from your browser.">
 <!-- Inline GMG favicon so the page stays a single file and never 404s. -->
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23091B3A' stroke='%230088FF' stroke-width='2'/%3E%3Cpolygon points='16,7 24,11.5 24,15 16,11.5' fill='%230088FF'/%3E%3Cpolygon points='10,16 16,20 22,16 22,20.5 16,24.5 10,20.5' fill='%23FF6A00'/%3E%3Ccircle cx='9.5' cy='12.5' r='1.8' fill='none' stroke='%2338B6FF' stroke-width='1.5'/%3E%3C/svg%3E">
@@ -40,15 +40,20 @@
     --warn: #FF9100;
   }
   * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
   body {
-    margin: 0;
-    padding: 2rem 1.25rem 3.5rem;
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 16px 16px 36px;
     min-height: 100vh;
     background: linear-gradient(180deg, #061126 0%, var(--navy) 100%);
     color: var(--text);
-    font: 15px/1.6 Inter, "Space Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-family: Inter, 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
   }
-  main { max-width: 48rem; margin: 0 auto; }
+  p { margin: 6px 0 10px; }
+  p:last-child { margin-bottom: 0; }
 
   .hdr, .card {
     position: relative;
@@ -57,6 +62,13 @@
     border: 1px solid var(--line);
     border-radius: 6px;
   }
+  .hdr {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 14px 16px;
+    margin-bottom: 12px;
+  }
   .hdr::before, .card::before {
     content: '';
     position: absolute;
@@ -64,20 +76,19 @@
     height: 2px;
     background: linear-gradient(90deg, var(--blue), var(--blue2) 68%, var(--orange));
   }
-  .hdr {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    padding: 16px 20px;
-    margin-bottom: 16px;
-  }
-  .logo { height: 44px; width: auto; flex: none; display: block; }
+  .logo { height: 38px; width: auto; flex: none; display: block; }
   .hdr-txt { flex: 1; min-width: 0; }
-  h1 { margin: 0; font-size: 1.5rem; line-height: 1.2; font-weight: 700; letter-spacing: .01em; }
+  h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: .02em;
+    color: var(--text);
+  }
   .sub {
-    margin-top: 4px;
+    font-size: 12px;
     color: var(--muted);
-    font-size: .875rem;
+    margin-top: 2px;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -85,19 +96,76 @@
   }
   .ver {
     display: inline-block;
-    padding: 2px 8px;
+    padding: 2px 7px;
     border-radius: 4px;
     background: var(--bg);
     border: 1px solid var(--line);
     color: var(--cyan);
-    font-size: .78rem;
+    font-size: 11px;
     font-weight: 600;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
-  .card { padding: 18px 20px; margin-bottom: 14px; }
+
+  .nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0 0 14px;
+    background: var(--surface);
+    padding: 5px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  .nav a {
+    flex: 1;
+    min-width: 96px;
+    text-align: center;
+    padding: 8px 10px;
+    border-radius: 4px;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: .03em;
+    color: var(--muted);
+    text-decoration: none;
+    border-bottom: 2px solid transparent;
+  }
+  .nav a:hover {
+    color: var(--text);
+    background: var(--surface2);
+    text-decoration: none;
+  }
+  .nav a.active {
+    background: linear-gradient(135deg, var(--blue), var(--blue2));
+    color: #fff;
+    border-bottom-color: var(--orange);
+  }
+
+  .strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0 0 14px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 10px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    font-size: 12px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 6px rgba(52,211,153,.6); }
+  .dot.err { background: var(--err); box-shadow: 0 0 6px rgba(255,90,95,.5); }
+  .dot.warn { background: var(--orange); box-shadow: 0 0 6px rgba(255,106,0,.6); }
+  .dot.dim { background: var(--muted); }
+
+  .card { padding: 16px; margin: 0 0 14px; }
   h2 {
     margin: 0 0 12px;
-    font-size: .95rem;
+    font-size: 15px;
     text-transform: uppercase;
     letter-spacing: .08em;
     color: var(--text);
@@ -113,39 +181,164 @@
     border: 2px solid var(--orange);
     border-radius: 50%;
     flex: none;
-    box-shadow: 0 0 0 2px rgba(255, 106, 0, .18);
+    box-shadow: 0 0 0 2px rgba(255,106,0,.18);
   }
-  p { margin: 0 0 .85rem; }
-  p:last-child { margin-bottom: 0; }
+
   code, kbd {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: .85em;
+    font-size: 12px;
     background: var(--bg);
     color: var(--cyan);
-    padding: 1px 6px;
-    border-radius: 4px;
+    padding: 1px 5px;
+    border-radius: 3px;
     border: 1px solid var(--line);
   }
   a { color: var(--cyan); text-decoration: none; }
   a:hover { text-decoration: underline; }
+  .online { color: var(--ok); }
+  .offline { color: var(--err); }
+  .muted { color: var(--muted); }
 
-  /* Supported board cards */
-  .boards { display: grid; gap: .75rem; margin: .85rem 0 0; }
+  .alert-warn { border-color: var(--orange); }
+  .alert-warn::before { background: linear-gradient(90deg, var(--orange), var(--orange2)); }
+  .alert-err { border-color: var(--err); }
+  .alert-err::before { background: var(--err); }
+
+  .fw-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 0 0 12px;
+  }
+
+  .flash {
+    background: var(--surface2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 16px;
+    text-align: center;
+    margin: 12px 0;
+  }
+  esp-web-install-button {
+    display: inline-block;
+    width: 100%;
+    --esp-tools-button-color: #FF6A00;
+    --esp-tools-button-text-color: #ffffff;
+    --esp-tools-button-border-radius: 4px;
+  }
+  esp-web-install-button:not(:defined) [slot="unsupported"],
+  esp-web-install-button:not(:defined) [slot="not-allowed"] {
+    display: none;
+  }
+  esp-web-install-button:not(:defined) button[slot="activate"] {
+    opacity: .7;
+    cursor: wait;
+  }
+  esp-web-install-button[active] button[slot="activate"] {
+    opacity: .55;
+    cursor: not-allowed;
+    pointer-events: none;
+  }
+
+  button, .btn-link {
+    background: linear-gradient(135deg, var(--blue), var(--blue2));
+    color: #fff;
+    padding: 12px 20px;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+    width: 100%;
+    font-family: inherit;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: .04em;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-decoration: none;
+  }
+  button:hover:not(:disabled), .btn-link:hover {
+    filter: brightness(1.12);
+    text-decoration: none;
+  }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  .btn-accent { background: linear-gradient(135deg, var(--orange), var(--orange2)); }
+  .btn-sec {
+    background: var(--surface2);
+    border: 1px solid var(--blue2);
+    color: var(--cyan);
+    font-weight: 600;
+  }
+  .btn-sec:hover:not(:disabled) { background: #13356E; filter: none; }
+
+  .flash-actions {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 12px 0;
+  }
+  .flash-actions .btn-link {
+    flex: 1;
+    min-width: 180px;
+    width: auto;
+    padding: 9px 14px;
+    font-size: 13px;
+  }
+
+  .unsupported {
+    color: var(--warn);
+    margin: 0;
+    text-align: left;
+    font-size: 13px;
+  }
+  .flash-note {
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.65;
+    margin: 10px 0 0;
+  }
+
+  .callout {
+    background: var(--surface2);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--orange);
+    border-radius: 0 6px 6px 0;
+    padding: 10px 14px;
+    margin: 12px 0;
+    font-size: 13px;
+  }
+  .callout.alert-warn {
+    border-color: var(--orange);
+    border-left-width: 3px;
+  }
+  .callout.alert-err {
+    border-color: var(--err);
+    border-left-width: 3px;
+  }
+  .callout p:first-child { margin-top: 0; }
+  .callout p:last-child { margin-bottom: 0; }
+
+  .boards {
+    display: grid;
+    gap: 10px;
+    margin: 12px 0 0;
+  }
   @media (min-width: 34rem) { .boards { grid-template-columns: 1fr 1fr; } }
   .board {
-    padding: .85rem 1rem;
+    padding: 12px 14px;
     background: var(--surface2);
     border: 1px solid var(--line);
     border-radius: 6px;
   }
   .board .name { font-weight: 700; display: block; color: var(--text); }
-  .board .detail { color: var(--muted); font-size: .84rem; display: block; margin-top: .2rem; }
+  .board .detail { color: var(--muted); font-size: 12px; display: block; margin-top: 3px; }
   .board .badge {
     display: inline-block;
-    margin-top: .45rem;
-    padding: 1px 7px;
+    margin-top: 7px;
+    padding: 2px 7px;
     border-radius: 3px;
-    font-size: .75rem;
+    font-size: 11px;
     font-weight: 600;
     background: var(--bg);
     color: var(--cyan);
@@ -153,72 +346,62 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
 
-  /* Flash panel */
-  .flash {
-    background: var(--surface2);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 1.5rem 1.25rem;
-    text-align: center;
-    margin: 1rem 0;
-  }
-  esp-web-install-button {
-    --esp-tools-button-color: #FF6A00;
-    --esp-tools-button-text-color: #ffffff;
-  }
-  button.primary {
-    font: inherit;
-    font-weight: 700;
-    letter-spacing: .04em;
-    cursor: pointer;
-    background: linear-gradient(135deg, var(--orange), var(--orange2));
-    color: #fff;
-    border: 0;
-    border-radius: 6px;
-    padding: .78rem 1.8rem;
-  }
-  button.primary:hover { filter: brightness(1.1); }
-  .unsupported {
-    color: var(--warn);
-    margin: 0;
-    text-align: left;
-  }
-  .flash-note { color: var(--muted); font-size: .85rem; margin: .9rem 0 0; }
-
-  ol, ul { margin: 0 0 .9rem; padding-left: 1.3rem; }
+  ol, ul { margin: 6px 0 12px; padding-left: 20px; }
   ol:last-child, ul:last-child { margin-bottom: 0; }
-  li { margin-bottom: .4rem; }
+  li { margin-bottom: 5px; }
 
-  .callout {
-    background: var(--surface2);
-    border: 1px solid var(--line);
-    border-left: 3px solid var(--orange);
-    border-radius: 0 6px 6px 0;
-    padding: .9rem 1.1rem;
-    margin: .85rem 0;
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+  td, th {
+    padding: 8px 10px;
+    text-align: left;
+    border-bottom: 1px solid var(--line);
+    font-size: 14px;
   }
-  .callout p:last-child { margin-bottom: 0; }
+  tr:last-child td, tr:last-child th { border-bottom: none; }
+  th { color: var(--muted); width: 45%; font-weight: 600; }
+  .val { color: var(--cyan); font-weight: 600; word-break: break-word; }
+
+  pre {
+    background: #050E20;
+    color: #CFE2FF;
+    border: 1px solid var(--line);
+    padding: 10px 12px;
+    border-radius: 4px;
+    overflow-x: auto;
+    font-size: 12px;
+    line-height: 1.45;
+    margin: 8px 0 0;
+  }
 
   details {
     background: var(--surface2);
     border: 1px solid var(--line);
     border-radius: 6px;
-    padding: .75rem 1rem;
-    margin-bottom: .6rem;
+    padding: 10px 14px;
+    margin-bottom: 8px;
   }
   details:last-child { margin-bottom: 0; }
-  details[open] { padding-bottom: .85rem; }
-  summary { cursor: pointer; font-weight: 600; color: var(--text); }
-  details p { margin-top: .55rem; color: var(--muted); }
+  summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: .03em;
+    color: var(--cyan);
+    list-style: none;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: '+ '; color: var(--orange); }
+  details[open] summary::before { content: '- '; }
+  details p { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
   details p strong { color: var(--text); }
 
   footer {
-    margin-top: 1.75rem;
-    padding-top: 1.1rem;
+    margin-top: 18px;
+    padding-top: 14px;
     border-top: 1px solid var(--line);
     color: var(--muted);
-    font-size: .85rem;
-    line-height: 1.7;
+    font-size: 12px;
+    line-height: 1.65;
   }
 </style>
 </head>
@@ -265,16 +448,85 @@
       </g>
     </svg>
     <div class="hdr-txt">
-      <h1>Flash esp-apc</h1>
+      <h1>APC UPS Web Flasher</h1>
       <div class="sub">
-        <span>Unified ESP32-S3 USB HID &rarr; MQTT UPS Bridge</span>
+        <span>ESP32-S3 USB HID &rarr; MQTT</span>
         <span class="ver">v__VERSION__</span>
       </div>
     </div>
   </header>
 
-  <section class="card">
-    <h2>1. Unified ESP32-S3 Firmware</h2>
+  <nav class="nav" aria-label="Flasher sections">
+    <a href="#flash" class="active">Web Flasher</a>
+    <a href="#boards">Boards</a>
+    <a href="#setup">Setup &amp; Wiring</a>
+    <a href="#troubleshooting">Troubleshooting</a>
+  </nav>
+
+  <div class="strip" aria-live="polite">
+    <span class="pill" id="pill-serial"><span class="dot dim"></span><span>Web Serial &middot; Checking...</span></span>
+    <span class="pill" id="pill-manifest"><span class="dot dim"></span><span>Manifest &middot; Checking...</span></span>
+    <span class="pill" id="pill-target"><span class="dot ok"></span><span>Target &middot; <code>ESP32-S3</code></span></span>
+  </div>
+
+  <section class="card" id="flash">
+    <h2>1. Connect &amp; Flash via USB</h2>
+    <div class="fw-meta">
+      <span>Image: <span class="val">esp-apc-__VERSION__-factory.bin</span></span>
+      <span class="ver">offset 0x0</span>
+    </div>
+
+    <div id="flash-alert" class="callout alert-warn" style="display:none"></div>
+
+    <div class="flash">
+      <esp-web-install-button id="installer" manifest="firmware/manifest.json">
+        <button type="button" class="btn-accent" slot="activate">Connect &amp; Flash Unified Firmware</button>
+        <p class="unsupported" slot="unsupported">
+          This browser does not support Web Serial. Open this page in desktop
+          <strong>Chrome</strong> or <strong>Microsoft Edge</strong>. Safari, Firefox, and mobile
+          browsers cannot access serial ports.
+        </p>
+        <p class="unsupported" slot="not-allowed">
+          This page must be served over <strong>HTTPS</strong> to access a serial port.
+        </p>
+      </esp-web-install-button>
+      <p class="flash-note">
+        Select your board's serial port in the browser prompt. Flashing
+        <code>esp-apc-__VERSION__-factory.bin</code> (bootloader + partition table + app)
+        takes roughly one minute — do not unplug the cable until complete.
+      </p>
+    </div>
+
+    <div class="flash-actions">
+      <a class="btn-link btn-sec" href="firmware/esp-apc-__VERSION__-factory.bin" download>Download -factory.bin</a>
+      <a class="btn-link btn-sec" href="https://github.com/gmg-design/esp-apc/releases/tag/v__VERSION__">Release Notes (v__VERSION__)</a>
+    </div>
+
+    <div class="callout">
+      <p>
+        <strong>Dual USB-C boards (N16R8 / N8R8 / DevKitC-1):</strong> flash through the
+        UART bridge port (shows up in your browser as <strong>WCH</strong> or
+        <strong>Silicon Labs</strong>, usually labelled <code>USB</code> or <code>UART</code>).
+        The other port (<strong>Espressif</strong>, native USB OTG on <code>GPIO19</code>/<code>GPIO20</code>)
+        is claimed by the UPS host driver 10 seconds after boot.
+      </p>
+      <p>
+        <strong>Single USB-C boards (SuperMini / S3-Zero):</strong> flash via USB first,
+        then move the cable to the UPS and power the board externally (5V + GND, routed to the
+        UPS USB cable).
+      </p>
+    </div>
+
+    <p class="muted" style="font-size:12px">
+      Tick <strong>Erase device</strong> for a brand-new board or when migrating from non-A/B firmware.
+      Flashing the factory image from <code>0x0</code> resets NVS config; once installed, future upgrades
+      should use <code>esp-apc-__VERSION__-ota.bin</code> in the device Web UI (<code>/</code> &rarr; Firmware Update),
+      which preserves NVS settings and supports automatic rollback on boot failure.
+    </p>
+  </section>
+
+  <section class="card" id="boards">
+    <h2>2. Supported Boards &amp; LED Presets</h2>
     <p>
       One factory image (<code>esp-apc-__VERSION__-factory.bin</code>, flashed at <code>0x0</code>)
       works across all supported <strong>ESP32-S3</strong> boards. It uses USB OTG
@@ -304,59 +556,15 @@
         <span class="badge">Web UI Preset: GPIO21 WS2812</span>
       </div>
     </div>
-    <p style="margin-top:.85rem;color:var(--muted);font-size:.875rem">
+    <p class="muted" style="margin-top:12px;font-size:12px">
       After flashing, you can switch board presets or test a custom pin live with
       <strong>Test LED (3s)</strong> in the Web UI (<code>/</code> &rarr; Status LED) — no reflash needed.
       Note: <strong>ESP32-C3</strong> is not supported (it lacks a USB Host controller).
     </p>
   </section>
 
-  <section class="card">
-    <h2>2. Connect &amp; Flash via USB</h2>
-    <div class="callout">
-      <p>
-        <strong>Dual USB-C boards (N16R8 / N8R8 / DevKitC-1):</strong> flash through the
-        UART bridge port (shows up in your browser as <strong>WCH</strong> or
-        <strong>Silicon Labs</strong>, usually labelled <code>USB</code> or <code>UART</code>).
-        The other port (<strong>Espressif</strong>, native USB OTG on <code>GPIO19</code>/<code>GPIO20</code>)
-        is claimed by the UPS host driver 10 seconds after boot.
-      </p>
-      <p>
-        <strong>Single USB-C boards (SuperMini / S3-Zero):</strong> flash via USB first,
-        then move the cable to the UPS and power the board externally (5V + GND, routed to the
-        UPS USB cable).
-      </p>
-    </div>
-
-    <div class="flash">
-      <esp-web-install-button id="installer" manifest="firmware/manifest.json">
-        <button class="primary" slot="activate">Connect &amp; Flash Unified Firmware</button>
-        <p class="unsupported" slot="unsupported">
-          This browser does not support Web Serial. Open this page in desktop
-          <strong>Chrome</strong> or <strong>Microsoft Edge</strong>. Safari, Firefox, and mobile
-          browsers cannot access serial ports.
-        </p>
-        <p class="unsupported" slot="not-allowed">
-          This page must be served over <strong>HTTPS</strong> to access a serial port.
-        </p>
-      </esp-web-install-button>
-      <p class="flash-note">
-        Select your board's serial port in the browser prompt. Flashing
-        <code>esp-apc-__VERSION__-factory.bin</code> (bootloader + partition table + app)
-        takes roughly one minute — do not unplug the cable until complete.
-      </p>
-    </div>
-
-    <p style="color:var(--muted);font-size:.875rem">
-      Tick <strong>Erase device</strong> for a brand-new board or when migrating from non-A/B firmware.
-      Flashing the factory image from <code>0x0</code> resets NVS config; once installed, future upgrades
-      should use <code>esp-apc-__VERSION__-ota.bin</code> in the device Web UI (<code>/</code> &rarr; Firmware Update),
-      which preserves NVS settings and supports automatic rollback on boot failure.
-    </p>
-  </section>
-
-  <section class="card">
-    <h2>3. Wi-Fi &amp; Home Assistant Setup</h2>
+  <section class="card" id="setup">
+    <h2>3. Wi-Fi, Home Assistant &amp; UPS Wiring</h2>
     <p>
       After flashing, the board waits <strong>10 seconds</strong> (serial reflash window), then starts
       an open Wi-Fi setup portal named <code>APC-XXXX</code> (from its MAC address):
@@ -371,20 +579,25 @@
       MQTT Auto-Discovery, and serves its live Web UI (<code>/</code> Config, <code>/status</code>
       Metrics &amp; Logs, <code>/hid</code> Raw HID Diagnostics).
     </p>
+    <div class="callout">
+      <p>
+        <strong>Connect the UPS:</strong> plug your APC UPS (HID Power Device Class <code>0x84</code>) into
+        the ESP32-S3 native USB OTG port (<code>GPIO19</code> D- / <code>GPIO20</code> D+). Because the APC
+        UPS USB interface is a <strong>5V sink</strong> and supplies no power, keep the ESP32-S3 powered at
+        <strong>5V</strong> and ensure <code>5V</code> and <code>GND</code> reach the UPS USB connector.
+      </p>
+    </div>
+    <table>
+      <tr><th>UPS USB Wire</th><th>ESP32-S3 Pin</th></tr>
+      <tr><th>D- (white)</th><td class="val">GPIO19</td></tr>
+      <tr><th>D+ (green)</th><td class="val">GPIO20</td></tr>
+      <tr><th>VCC (red)</th><td class="val">5V</td></tr>
+      <tr><th>GND (black)</th><td class="val">GND</td></tr>
+    </table>
   </section>
 
-  <section class="card">
-    <h2>4. Connect the UPS</h2>
-    <p>
-      Plug your APC UPS (HID Power Device Class <code>0x84</code>) into the ESP32-S3 native USB OTG
-      port (<code>GPIO19</code> D- / <code>GPIO20</code> D+). Because the APC UPS USB interface is a
-      <strong>5V sink</strong> and supplies no power, keep the ESP32-S3 powered at <strong>5V</strong>
-      and ensure <code>5V</code> and <code>GND</code> reach the UPS USB connector.
-    </p>
-  </section>
-
-  <section class="card">
-    <h2>Troubleshooting</h2>
+  <section class="card" id="troubleshooting">
+    <h2>4. Troubleshooting</h2>
 
     <details>
       <summary>No serial port appears when plugging in the board</summary>
@@ -423,12 +636,12 @@
     </details>
 
     <details>
-      <summary>I prefer building or flashing from source</summary>
+      <summary>Building or flashing from source</summary>
       <p>
         See <a href="https://github.com/gmg-design/esp-apc#building-from-source">Building from Source</a>
-        in the repository for ESP-IDF v5.3.4 build instructions, or run
-        <code>esptool.py --chip esp32s3 -b 460800 write_flash 0x0 esp-apc-__VERSION__-factory.bin</code>.
+        in the repository for ESP-IDF v5.3.4 build instructions, or flash the unified image locally with:
       </p>
+      <pre>esptool.py --chip esp32s3 -b 460800 write_flash 0x0 esp-apc-__VERSION__-factory.bin</pre>
     </details>
   </section>
 
@@ -450,6 +663,98 @@
 
 </main>
 
-<script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
+<script id="ewt-script" type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
+<script>
+(function () {
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll('.nav a[href^="#"]'));
+  function setActiveNav(hash) {
+    var target = hash || '#flash';
+    var matched = false;
+    navLinks.forEach(function (link) {
+      var isMatch = link.getAttribute('href') === target;
+      link.classList.toggle('active', isMatch);
+      if (isMatch) matched = true;
+    });
+    if (!matched && navLinks.length) navLinks[0].classList.add('active');
+  }
+  navLinks.forEach(function (link) {
+    link.addEventListener('click', function () {
+      setActiveNav(link.getAttribute('href'));
+    });
+  });
+  window.addEventListener('hashchange', function () {
+    setActiveNav(window.location.hash);
+  });
+  setActiveNav(window.location.hash);
+
+  function setPill(id, state, labelHtml) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    var dot = el.querySelector('.dot');
+    var span = el.querySelector('span:last-child');
+    if (dot) dot.className = 'dot ' + state;
+    if (span) span.innerHTML = labelHtml;
+  }
+
+  var alertBox = document.getElementById('flash-alert');
+  function showAlert(kind, msg) {
+    if (!alertBox) return;
+    alertBox.className = 'callout ' + (kind === 'err' ? 'alert-err' : 'alert-warn');
+    alertBox.textContent = msg;
+    alertBox.style.display = 'block';
+  }
+
+  if (!window.isSecureContext) {
+    setPill('pill-serial', 'warn', 'HTTPS Required');
+  } else if ('serial' in navigator) {
+    setPill('pill-serial', 'ok', 'Web Serial &middot; Ready');
+  } else {
+    setPill('pill-serial', 'err', 'Web Serial Unavailable');
+  }
+
+  var ewtScript = document.getElementById('ewt-script');
+  if (ewtScript) {
+    ewtScript.addEventListener('error', function () {
+      showAlert('err', 'Failed to load ESP Web Tools from unpkg.com. Check your internet connection or use esptool.py from Troubleshooting below.');
+    });
+  }
+
+  if (window.location.protocol === 'file:') {
+    setPill('pill-manifest', 'warn', 'Local Preview &middot; No Manifest');
+    showAlert('warn', 'Opened via file:// — browser security blocks fetching firmware/manifest.json. Serve over HTTPS (or localhost) to test flashing.');
+    return;
+  }
+
+  var installer = document.getElementById('installer');
+  var manifestPath = (installer && installer.getAttribute('manifest')) || 'firmware/manifest.json';
+  var manifestUrl = new URL(manifestPath, window.location.href);
+
+  fetch(manifestUrl.href, { cache: 'no-store' })
+    .then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    })
+    .then(function (manifest) {
+      var build = manifest && Array.isArray(manifest.builds) ? manifest.builds[0] : null;
+      var part = build && Array.isArray(build.parts) ? build.parts[0] : null;
+      if (!build || build.chipFamily !== 'ESP32-S3' || !part || !part.path || part.offset !== 0) {
+        throw new Error('Invalid ESP32-S3 manifest structure');
+      }
+      var binUrl = new URL(part.path, manifestUrl);
+      return fetch(binUrl.href, { method: 'HEAD', cache: 'no-store' })
+        .then(function (headResp) {
+          if (!headResp.ok) throw new Error('Binary HTTP ' + headResp.status);
+          var len = parseInt(headResp.headers.get('content-length') || '', 10);
+          var sizeTxt = isFinite(len) && len > 0 ? ' (' + (len / (1024 * 1024)).toFixed(2) + ' MB)' : '';
+          var ver = manifest.version ? 'v' + manifest.version : 'Ready';
+          setPill('pill-manifest', 'ok', 'Firmware &middot; ' + ver + sizeTxt);
+        });
+    })
+    .catch(function (err) {
+      setPill('pill-manifest', 'err', 'Manifest Unavailable');
+      showAlert('err', 'Could not load ' + manifestPath + ' (' + (err && err.message ? err.message : 'fetch error') + '). If viewing a raw checkout, wait for GitHub Pages deployment or download the factory binary directly.');
+    });
+})();
+</script>
 </body>
 </html>

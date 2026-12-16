@@ -2,7 +2,7 @@
 #   https://gmg-design.github.io/esp-apc/
 #
 # Runs after a release is published, so the page always offers whatever the
-# newest release contains. It never builds firmware: it takes the merged images
+# newest release contains. It never builds firmware: it takes the unified factory image
 # straight from the release assets, which is the same file anyone would download
 # and flash by hand.
 #
@@ -99,6 +99,11 @@ jobs:
           # Jekyll would otherwise try to process the site and can drop files.
           touch site/.nojekyll
           python3 .github/scripts/build_flasher_manifests.py site/firmware "$VERSION"
+          manifest_rel=$(sed -n 's/.*manifest="\([^"]*\)".*/\1/p' site/index.html | head -n1)
+          if [ -z "$manifest_rel" ] || [ ! -f "site/$manifest_rel" ]; then
+            echo "::error::site/index.html manifest '$manifest_rel' not found in site/"
+            exit 1
+          fi
           find site -type f | sort
 
       - uses: actions/configure-pages@v5

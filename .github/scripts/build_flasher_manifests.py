@@ -47,10 +47,42 @@ def main(argv: list[str]) -> int:
         path = firmware_dir / manifest_name
         path.write_text(json.dumps(manifest, indent=2) + "\n")
 
-    return verify(firmware_dir)
+    return verify(firmware_dir, version)
 
 
-def verify(firmware_dir: Path) -> int:
+def verify_factory_binary(path: Path, binary: Path) -> bool:
+    """Verify binary exists, has plausible size, and carries ESP32-S3 factory markers."""
+    if not binary.is_file():
+        print(f"::error file={path}::missing firmware {binary.name}")
+        return False
+    size = binary.stat().st_size
+    print(f"{path.name} -> {binary.name} ({size:,} bytes)")
+    if size < MIN_PLAUSIBLE_BYTES:
+        print(
+            f"::error file={path}::{binary.name} is only {size} bytes, "
+            "which is too small to be a factory image"
+        )
+        return False
+
+    with binary.open("rb") as fh:
+        hdr = fh.read(16)
+        if len(hdr) < 16 or hdr[0] != 0xE9 or hdr[12:14] != b"\x09\x00":
+            print(
+                f"::error file={path}::{binary.name} does not have an ESP32-S3 bootloader header at 0x0"
+            )
+            return False
+        fh.seek(0x8000)
+        part_tbl = fh.read(2)
+        if part_tbl != b"\xAA\x50":
+            print(
+                f"::error file={path}::{binary.name} is missing the ESP partition table magic (0xAA50) at 0x8000"
+            )
+            return False
+
+    return True
+
+
+def verify(firmware_dir: Path, version: str) -> int:
     """Read every manifest back the way the browser will, and prove it resolves."""
     failed = False
 
@@ -69,20 +101,42 @@ def verify(firmware_dir: Path) -> int:
             failed = True
             continue
 
-        for build in manifest["builds"]:
-            for part in build["parts"]:
-                binary = firmware_dir / part["path"]
-                if not binary.is_file():
-                    print(f"::error file={path}::missing firmware {part['path']}")
-                    failed = True
-                    continue
-                size = binary.stat().st_size
-                print(f"{path.name} -> {part['path']} ({size:,} bytes)")
-                if size < MIN_PLAUSIBLE_BYTES:
+        if manifest.get("version") != version:
+            print(
+                f"::error file={path}::manifest version {manifest.get('version')!r} != {version!r}"
+            )
+            failed = True
+        if manifest.get("new_install_prompt_erase") is not True:
+            print(
+                f"::error file={path}::new_install_prompt_erase must be true"
+            )
+            failed = True
+
+        builds = manifest.get("builds") or []
+        if not builds:
+            print(f"::error file={path}::manifest has no builds")
+            failed = True
+            continue
+
+        for build in builds:
+            if build.get("chipFamily") != "ESP32-S3":
+                print(
+                    f"::error file={path}::chipFamily {build.get('chipFamily')!r} != 'ESP32-S3'"
+                )
+                failed = True
+            parts = build.get("parts") or []
+            if not parts:
+                print(f"::error file={path}::build has no parts")
+                failed = True
+                continue
+            for part in parts:
+                if part.get("offset") != 0:
                     print(
-                        f"::error file={path}::{part['path']} is only {size} bytes, "
-                        "which is too small to be a factory image"
+                        f"::error file={path}::part offset {part.get('offset')!r} != 0"
                     )
+                    failed = True
+                binary = firmware_dir / part["path"]
+                if not verify_factory_binary(path, binary):
                     failed = True
 
     return 1 if failed else 0

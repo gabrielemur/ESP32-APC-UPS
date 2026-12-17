@@ -102,10 +102,7 @@ Each release publishes two binaries (plus `SHA256SUMS.txt`). Choosing the right 
 
 ### Commands
 
-**First installation / Browser Web Flasher or USB (`-factory.bin`):**
-
-- **Browser (no tools required)**: open the Web Flasher ([docs/flasher/index.html](docs/flasher/index.html), published on GitHub Pages at [gmg-design.github.io/ESP32-APC-UPS](https://gmg-design.github.io/ESP32-APC-UPS/)) in desktop Chrome or Edge, plug in the USB port, and flash directly via Web Serial, **or**
-- **Command line (`esptool.py`)**:
+**First installation via USB (`-factory.bin`):**
 
 ```bash
 esptool.py --chip esp32s3 -b 460800 write_flash 0x0 esp-apc-<version>-factory.bin
@@ -143,7 +140,7 @@ curl -X POST --data-binary @esp-apc-<version>-ota.bin http://<device-ip>/ota
 
 ## Quick Start
 
-1. Flash **`esp-apc-<version>-factory.bin`** at offset `0x0` via the Web Flasher or `esptool.py`.
+1. Flash **`esp-apc-<version>-factory.bin`** at offset `0x0` using `esptool.py`.
 2. On first boot (no saved Wi-Fi SSID in NVS), the board raises an open SoftAP named **`APC-XXXX`** (last two bytes of its MAC address).
 3. Join `APC-XXXX` from a phone or PC. The captive portal opens automatically, or browse to **`http://192.168.4.1/`**.
 4. Configure your **Wi-Fi**, **MQTT Broker URL** (e.g., `mqtt://192.168.1.100`), optional **Device Identity**, and **Status LED** preset for your board, then click **Save & Reboot**.

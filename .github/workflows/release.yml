@@ -98,16 +98,3 @@ jobs:
           body_path: notes.md
           files: dist/*
           fail_on_unmatched_files: true
-
-  # Republish the web flasher against stable releases only (skip alpha/beta/rc).
-  pages:
-    name: publish web flasher
-    if: ${{ !contains(github.ref, 'alpha') && !contains(github.ref, 'beta') && !contains(github.ref, 'rc') }}
-    needs: [verify, publish]
-    uses: ./.github/workflows/pages.yml
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    with:
-      tag: v${{ needs.verify.outputs.version }}

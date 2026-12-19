@@ -25,8 +25,10 @@ Plug an ESP32-S3 into your UPS via USB OTG, complete a one-time setup in the cap
 - **Home Assistant Auto-Discovery**: publishes **28 sensor entities** automatically and re-publishes discovery once USB identity strings (`manufacturer` / `model`) arrive or after MQTT reconnects.
 - **Resilient Wi-Fi & Non-Fatal MQTT**: boots into an open SoftAP (`APC-XXXX` with DNS hijack at `192.168.4.1`) when unconfigured or if the saved Wi-Fi cannot be reached at boot (`WIFI_MAX_RETRY = 10`, spaced by 2 s). An already-provisioned fallback portal with no connected client reboots after 5 minutes to retry the saved network; once joined, reconnects run indefinitely with `1s`–`60s` exponential backoff. Blank or invalid MQTT broker URLs disable MQTT safely without boot-looping.
 - **Modern Web UI & Live Diagnostics**:
-  - `/` — Wi-Fi (with on-demand STA scan), MQTT & Telemetry, Device Identity, Status LED presets & live 3 s test, Advanced Options (`WiFi Power Save`), OTA Firmware Update, and Reboot / Factory Reset.
-  - `/status` — live UPS telemetry, active firmware version & OTA slot (`ota_0` / `ota_1`, `pending verify`), connection state (IP, RSSI, MQTT, WiFi Power Save), and an 80-line serial log ring buffer.
+  - `/` — live **UPS Dashboard** with 60-minute in-memory history and inline SVG charts.
+  - `/config` — Wi-Fi (with on-demand STA scan), MQTT & Telemetry, Device Identity, Status LED presets & live 3 s test, Advanced Options (`WiFi Power Save`), OTA Firmware Update, and Reboot / Factory Reset.
+  - `/status` — live UPS telemetry, active firmware version & OTA slot (`ota_0` / `ota_1`, `pending verify`), connection state (IP, RSSI, MQTT, WiFi Power Save), and an 80-line serial log ring buffer (auto-updated via `/api/logs`).
+  - `/api/metrics` & `/api/logs` — JSON endpoints for live metrics/60-min history and serial logs.
   - `/hid` — raw HID report descriptor, live reports, parsed field table, and shadow decode diff.
   - `/led` — read-only current LED status (`GET`) and runtime pin/color probe & safe GPIO sweep (`POST`).
 - **A/B OTA Updates with Automatic Rollback**: dual OTA partitions (`ota_0` / `ota_1`) with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`, 15-second post-boot health verification, and persistent NVS storage across updates.
@@ -38,7 +40,15 @@ Plug an ESP32-S3 into your UPS via USB OTG, complete a one-time setup in the cap
 <div align="center">
 <table>
   <tr>
-    <th align="center">Web Configuration UI (<code>/</code>)</th>
+    <th colspan="2" align="center">UPS Dashboard (<code>/</code>)</th>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/images/dashboard.png" alt="UPS Dashboard" width="680">
+    </td>
+  </tr>
+  <tr>
+    <th align="center">Web Configuration UI (<code>/config</code>)</th>
     <th align="center">Live Status &amp; Serial Logs (<code>/status</code>)</th>
   </tr>
   <tr>
@@ -171,7 +181,7 @@ curl -X POST --data-binary @esp-apc-<version>-ota.bin http://<device-ip>/ota
 
 ## Configuration
 
-### Web UI (`http://<device-ip>/`)
+### Web UI (`http://<device-ip>/config`)
 
 All settings are saved in NVS and preserved across OTA updates:
 
@@ -264,8 +274,11 @@ Discovery payloads are published under `homeassistant/sensor/<device_id>/<entity
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/` | `GET` | Configuration UI (Wi-Fi, MQTT, Identity, Interval, Status LED, Advanced Options, OTA, Maintenance) |
+| `/` | `GET` | Live UPS Dashboard with 60-minute metrics history and inline SVG charts |
+| `/config` | `GET` | Configuration UI (Wi-Fi, MQTT, Identity, Interval, Status LED, Advanced Options, OTA, Maintenance) |
 | `/status` | `GET` | Live UPS metrics, firmware/OTA slot state, connection telemetry, and 80-line serial log ring |
+| `/api/metrics` | `GET` | JSON snapshot of current UPS metrics and 60-minute history series |
+| `/api/logs` | `GET` | JSON snapshot of the 80-line serial log ring buffer |
 | `/hid` | `GET` | Plain-text raw HID descriptor, last reports, parsed fields, and shadow decode diff |
 | `/scan` | `GET` | Wi-Fi scan JSON (`[{"s":"...","r":RSSI,"o":open}]`; `?refresh=1` scans in STA mode only) |
 | `/led` | `GET` | Read-only status of the active Status LED binding |
@@ -294,7 +307,7 @@ Build outputs:
 - `build/merged.bin` — **factory image** (flash at `0x0`)
 - `build/apc_usb_mqtt_bridge.bin` — **OTA image** (upload to `/ota`)
 
-Versioning in [main/version.h](main/version.h) uses CalVer with a `-gmg` suffix (e.g., `2026.12.0-gmg`), extracted automatically by [CMakeLists.txt](CMakeLists.txt) into `PROJECT_VER`.
+Versioning in [main/version.h](main/version.h) uses CalVer with a `-gmg` suffix (e.g., `2026.12.1-gmg`), extracted automatically by [CMakeLists.txt](CMakeLists.txt) into `PROJECT_VER`.
 
 <details>
 <summary><strong>Host-side unit tests &amp; HID capture replay</strong></summary>
@@ -325,7 +338,7 @@ cc -Wall -Wextra -Imain -o /tmp/replay test/hid_replay.c main/hid_pdc.c main/ups
 |---|---|---|
 | `usb_host` | `usb_host_task` | USB Host library & client events, HID report descriptor & USB identity strings, interrupt IN reports (`EP 0x81`), Feature polling (`EP 0x00`) |
 | `mqtt_publish` | `mqtt_publish_task` | Home Assistant discovery payloads (on connect, reconnect, or USB identity arrival) and periodic `ups_metrics_t` publishing at `publish_interval_ms` |
-| `httpd` | `http_server_start` | Serves `/`, `/status`, `/hid`, `/scan`, `/led`, `/save`, `/ota`, `/reboot`, `/reset`, plus `/*` `302` captive-portal redirect in AP mode |
+| `httpd` | `http_server_start` | Serves `/`, `/config`, `/status`, `/api/metrics`, `/api/logs`, `/hid`, `/scan`, `/led`, `/save`, `/ota`, `/reboot`, `/reset`, plus `/*` `302` captive-portal redirect in AP mode |
 | `dns_hijack` | `dns_hijack_task` | Active only in SoftAP portal mode; answers DNS `A` queries with `192.168.4.1` |
 | `led_status` | `led_task` | Drives the configured WS2812 or plain GPIO LED (`WIFI_DOWN` blinking dim red, `WIFI_UP` solid dim red) |
 

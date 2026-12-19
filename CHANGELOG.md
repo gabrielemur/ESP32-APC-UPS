@@ -1,5 +1,22 @@
 # Changelog
 
+## v2026.12.1-gmg
+
+*2026-12-19 — UPS Dashboard UI, metrics history, live logs, and documentation update*
+
+### Web UI & Telemetry
+- **UPS Dashboard homepage** (`http_server.c`, `web_theme.h`, `metrics_history.c`, `metrics_history.h`, `main.c`): added a live UPS dashboard with 60-minute in-memory metrics history, inline SVG charts, and live logs polling.
+- **Refreshed screenshots** (`docs/images/dashboard.png`, `docs/images/web-ui.png`, `docs/images/status-page.png`): added the new dashboard capture and updated existing Web UI screenshots.
+
+### Documentation & Tooling
+- **Step-by-step `esptool` flashing guide** (`docs/flashing-esptool.md`, `README.md`): added cross-platform flashing instructions (Windows, macOS, Linux), drivers, `erase_flash`, and troubleshooting, and modernized the `README.md` layout.
+- **Repository rename & Web Flasher parked** (`README.md`, `scripts/flash-mac.command`, `docs/flasher/`, `.github/workflows/release.yml`): updated citations to `gmg-design/ESP32-APC-UPS`, parked the Web Flasher under `docs/flasher/`, and disabled GitHub Pages deployment from releases.
+
+### Build Artifacts (`2026.12.1-gmg`, ESP32-S3 4 MB A/B OTA)
+- **`esp-apc-2026.12.1-gmg-factory.bin`** (first USB install / full flash at `0x0`, includes rollback-enabled bootloader + A/B partition table + app): `1,262,464 B` (`0x134380`) — SHA-256 `a4918ccc3697a3b59ec20e85a1f796006c9942435ca30b3b76c2c8ff75471667`
+- **`esp-apc-2026.12.1-gmg-ota.bin`** (OTA app update via Web UI / `curl`): `1,131,392 B` (`0x114380`, 42% free in `0x1e0000` OTA slot) — SHA-256 `2a90c4c06ab302d122a6caf15bded3ff534df9360ebbbe4360e149153fad3458`
+- **`SHA256SUMS.txt`**: SHA-256 checksums for both binaries
+
 ## v2026.12.0-gmg
 
 *2026-12-16 — First stable main release (fork `gmg-design/ESP32-APC-UPS`, unified ESP32-S3 build)*

@@ -64,7 +64,7 @@ Plug an ESP32-S3 into your UPS via USB OTG, complete a one-time setup in the cap
 
 ## Quick Start
 
-1. Download **`esp-apc-<version>-factory.bin`** from [Releases](https://github.com/gmg-design/ESP32-APC-UPS/releases) and flash it at offset `0x0` using `esptool.py`.
+1. Download **`esp-apc-<version>-factory.bin`** from [Releases](https://github.com/gmg-design/ESP32-APC-UPS/releases) and flash it at offset `0x0` using `esptool` (see the [step-by-step `esptool` flashing guide](docs/flashing-esptool.md)).
 2. On first boot (no saved Wi-Fi SSID in NVS), the board starts an open SoftAP named **`APC-XXXX`** (last two bytes of its MAC address).
 3. Join `APC-XXXX` from a phone or PC — the captive portal opens automatically, or visit **`http://192.168.4.1/`**.
 4. Configure your **Wi-Fi**, **MQTT Broker URL** (e.g., `mqtt://192.168.1.100`), optional **Device Identity**, and your board's **Status LED** preset, then click **Save & Reboot**.
@@ -143,9 +143,14 @@ sha256sum -c SHA256SUMS.txt
 
 First-time installation via USB (`-factory.bin`):
 
-```bash
-esptool.py --chip esp32s3 -b 460800 write_flash 0x0 esp-apc-<version>-factory.bin
-```
+| OS | Find Serial Port | Flash at `0x0` |
+|---|---|---|
+| **Windows (PowerShell)** | `[System.IO.Ports.SerialPort]::GetPortNames()` | `python -m esptool --chip esp32s3 -p COM5 -b 460800 write_flash 0x0 .\esp-apc-<version>-factory.bin` |
+| **macOS** | `ls /dev/cu.usb*` | `python3 -m esptool --chip esp32s3 -p /dev/cu.usbmodem1101 -b 460800 write_flash 0x0 esp-apc-<version>-factory.bin` |
+| **Linux** | `ls /dev/ttyACM* /dev/ttyUSB*` | `python3 -m esptool --chip esp32s3 -p /dev/ttyACM0 -b 460800 write_flash 0x0 esp-apc-<version>-factory.bin` |
+
+> [!TIP]
+> New to `esptool` or hitting connection/driver issues? Follow the complete **[step-by-step `esptool` flashing guide](docs/flashing-esptool.md)** (installation, drivers, `erase_flash`, `BOOT` + `RESET`, and troubleshooting).
 
 Network OTA update (`-ota.bin`):
 

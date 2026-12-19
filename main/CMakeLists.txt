@@ -9,6 +9,7 @@ idf_component_register(
         "usb_host_manager.c"
         "hid_debug.c"
         "http_server.c"
+        "metrics_history.c"
         "dns_hijack.c"
         "led_status.c"
     INCLUDE_DIRS

@@ -6,6 +6,7 @@
 #include "usb_host_manager.h"
 #include "wifi_manager.h"
 #include "mqtt_manager.h"
+#include "metrics_history.h"
 #include "led_status.h"
 #include "web_theme.h"
 #include "esp_http_server.h"
@@ -346,7 +347,36 @@ static void html_escape(char *dst, const char *src, size_t dst_size)
     dst[di] = '\0';
 }
 
-/* ═══════════════ GET / — Config Page ═══════════════ */
+static void json_escape(char *dst, const char *src, size_t dst_size)
+{
+    if (dst == NULL || dst_size == 0) return;
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+
+    size_t di = 0;
+    while (*src && di + 7 < dst_size) {
+        unsigned char c = (unsigned char)*src++;
+        switch (c) {
+            case '"':  dst[di++] = '\\'; dst[di++] = '"';  break;
+            case '\\': dst[di++] = '\\'; dst[di++] = '\\'; break;
+            default:
+                if (c < 0x20) {
+                    int w = snprintf(dst + di, dst_size - di, "\\u%04x", c);
+                    if (w > 0) {
+                        size_t rem = dst_size - di - 1;
+                        di += ((size_t)w < rem) ? (size_t)w : rem;
+                    }
+                } else {
+                    dst[di++] = (char)c;
+                }
+        }
+    }
+    dst[di] = '\0';
+}
+
+/* ═══════════════ Page Header & Navigation ═══════════════ */
 
 static void set_no_cache(httpd_req_t *req)
 {
@@ -355,14 +385,12 @@ static void set_no_cache(httpd_req_t *req)
 
 static void send_page_header(httpd_req_t *req, const char *title, const char *active_path, bool auto_refresh)
 {
-    char nav[384];
+    (void)auto_refresh;
+    char nav[512];
     httpd_resp_sendstr_chunk(req,
         "<!DOCTYPE html><html lang='en'><head>"
         "<meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>");
-    if (auto_refresh) {
-        httpd_resp_sendstr_chunk(req, "<meta http-equiv='refresh' content='5'>");
-    }
     httpd_resp_sendstr_chunk(req, GMG_FAVICON_LINK);
     httpd_resp_sendstr_chunk(req, "<title>");
     httpd_resp_sendstr_chunk(req, title);
@@ -376,26 +404,376 @@ static void send_page_header(httpd_req_t *req, const char *title, const char *ac
         "</h1><div class='sub'><span>ESP32-S3 USB HID &rarr; MQTT</span>"
         "<span class='ver'>v" HMS_ESP_APC_VERSION "</span></div></div></div>");
 
-    bool is_cfg  = (active_path != NULL && strcmp(active_path, "/") == 0);
+    bool is_home = (active_path != NULL && strcmp(active_path, "/") == 0);
+    bool is_cfg  = (active_path != NULL && strcmp(active_path, "/config") == 0);
     bool is_stat = (active_path != NULL && strcmp(active_path, "/status") == 0);
     snprintf(nav, sizeof(nav),
-        "<div class='nav'>"
-        "<a href='/'%s>Config</a>"
-        "<a href='/status'%s>Status &amp; Logs</a>"
-        "<a href='/hid'>Raw HID</a>"
-        "</div>",
-        is_cfg  ? " class='active'" : "",
-        is_stat ? " class='active'" : "");
+        "<nav class='nav' aria-label='Main navigation'>"
+        "<a href='/'%s%s>Home</a>"
+        "<a href='/config'%s%s>Config</a>"
+        "<a href='/status'%s%s>Logs</a>"
+        "<a href='/hid'>HID</a>"
+        "</nav>",
+        is_home ? " class='active'" : "", is_home ? " aria-current='page'" : "",
+        is_cfg  ? " class='active'" : "", is_cfg  ? " aria-current='page'" : "",
+        is_stat ? " class='active'" : "", is_stat ? " aria-current='page'" : "");
     httpd_resp_sendstr_chunk(req, nav);
 }
 
-static esp_err_t root_handler(httpd_req_t *req)
+/* ═══════════════ GET /api/metrics & GET /api/logs ═══════════════ */
+
+static esp_err_t api_metrics_handler(httpd_req_t *req)
+{
+    set_no_cache(req);
+    httpd_resp_set_type(req, "application/json");
+
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
+    ups_metrics_t m;
+    apc_hid_get_metrics_snapshot(&m);
+    if (m.valid) {
+        metrics_history_sample_if_due(&m, now_ms);
+    }
+
+    char ip_str[20] = {0};
+    bool has_ip = wifi_get_ip_str(ip_str, sizeof(ip_str));
+    int rssi = 0;
+    bool has_rssi = wifi_get_rssi(&rssi);
+
+    char ssid_j[160], ip_j[48], status_j[160], beeper_j[64], stest_j[160];
+    char mfg_j[128], model_j[128], serial_j[96], fw_j[96], chem_j[64];
+    json_escape(ssid_j,   current_config->wifi_ssid, sizeof(ssid_j));
+    json_escape(ip_j,     has_ip ? ip_str : "",      sizeof(ip_j));
+    json_escape(status_j, m.status_string,           sizeof(status_j));
+    json_escape(beeper_j, m.beeper_status,           sizeof(beeper_j));
+    json_escape(stest_j,  m.self_test_result,        sizeof(stest_j));
+    json_escape(mfg_j,    m.ups_manufacturer,        sizeof(mfg_j));
+    json_escape(model_j,  m.ups_model,               sizeof(model_j));
+    json_escape(serial_j, m.ups_serial,              sizeof(serial_j));
+    json_escape(fw_j,     m.firmware_version,        sizeof(fw_j));
+    json_escape(chem_j,   m.battery_type,            sizeof(chem_j));
+
+    char buf[1024];
+    snprintf(buf, sizeof(buf),
+        "{\"uptime_s\":%lu,\"valid\":%s,\"portal\":%s,"
+        "\"wifi\":{\"connected\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":",
+        (unsigned long)(now_ms / 1000ULL),
+        m.valid ? "true" : "false",
+        wifi_portal_active() ? "true" : "false",
+        wifi_is_connected() ? "true" : "false",
+        ssid_j, ip_j);
+    httpd_resp_sendstr_chunk(req, buf);
+
+    if (has_rssi) {
+        snprintf(buf, sizeof(buf), "%d", rssi);
+        httpd_resp_sendstr_chunk(req, buf);
+    } else {
+        httpd_resp_sendstr_chunk(req, "null");
+    }
+
+    snprintf(buf, sizeof(buf),
+        "},\"mqtt\":{\"enabled\":%s,\"connected\":%s},"
+        "\"usb\":{\"connected\":%s},"
+        "\"ups\":{\"status\":\"%s\",\"online\":%s,\"discharging\":%s,\"charging\":%s,"
+        "\"low_battery\":%s,\"overload\":%s,\"replace_battery\":%s,\"boost\":%s,\"trim\":%s,"
+        "\"battery_charge\":%.1f,\"battery_voltage\":%.2f,\"battery_voltage_nominal\":%.1f,"
+        "\"battery_runtime\":%.0f,\"battery_charge_low\":%.0f,"
+        "\"input_voltage\":%.1f,\"input_voltage_nominal\":%.1f,"
+        "\"transfer_low\":%.0f,\"transfer_high\":%.0f,"
+        "\"load_percent\":%.1f,\"nominal_power\":%.0f,",
+        current_config->mqtt_url[0] != '\0' ? "true" : "false",
+        mqtt_is_connected() ? "true" : "false",
+        usb_ups_is_connected() ? "true" : "false",
+        status_j,
+        m.status.online ? "true" : "false",
+        m.status.discharging ? "true" : "false",
+        m.status.charging ? "true" : "false",
+        m.status.low_battery ? "true" : "false",
+        m.status.overload ? "true" : "false",
+        m.status.replace_battery ? "true" : "false",
+        m.status.boost ? "true" : "false",
+        m.status.trim ? "true" : "false",
+        (double)m.battery_charge, (double)m.battery_voltage, (double)m.battery_nominal_voltage,
+        (double)m.battery_runtime, (double)m.low_battery_charge_threshold,
+        (double)m.input_voltage, (double)m.input_voltage_nominal,
+        (double)m.low_voltage_transfer, (double)m.high_voltage_transfer,
+        (double)m.load_percent, (double)m.nominal_power);
+    httpd_resp_sendstr_chunk(req, buf);
+
+    snprintf(buf, sizeof(buf),
+        "\"beeper\":\"%s\",\"self_test\":\"%s\","
+        "\"manufacturer\":\"%s\",\"model\":\"%s\",\"serial\":\"%s\","
+        "\"firmware\":\"%s\",\"chemistry\":\"%s\"},\"history\":[",
+        beeper_j, stest_j, mfg_j, model_j, serial_j, fw_j, chem_j);
+    httpd_resp_sendstr_chunk(req, buf);
+
+    metrics_sample_t hist[METRICS_HISTORY_CAPACITY];
+    int n = metrics_history_snapshot(hist, METRICS_HISTORY_CAPACITY);
+    for (int i = 0; i < n; i++) {
+        snprintf(buf, sizeof(buf), "%s[%lu,%u,%u,%.1f,%.2f]",
+                 i ? "," : "",
+                 (unsigned long)hist[i].uptime_s,
+                 (unsigned)hist[i].battery_charge,
+                 (unsigned)hist[i].load_percent,
+                 (double)hist[i].input_voltage_dv / 10.0,
+                 (double)hist[i].battery_voltage_cv / 100.0);
+        httpd_resp_sendstr_chunk(req, buf);
+    }
+
+    httpd_resp_sendstr_chunk(req, "]}");
+    httpd_resp_sendstr_chunk(req, NULL);
+    return ESP_OK;
+}
+
+static esp_err_t api_logs_handler(httpd_req_t *req)
+{
+    set_no_cache(req);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr_chunk(req, "[");
+
+    if (log_mutex && xSemaphoreTake(log_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        int start = (log_count < LOG_RING_SIZE) ? 0 : log_write_idx;
+        int count = (log_count < LOG_RING_SIZE) ? log_count : LOG_RING_SIZE;
+        for (int i = 0; i < count; i++) {
+            int idx = (start + i) % LOG_RING_SIZE;
+            char escaped[448];
+            json_escape(escaped, log_ring[idx], sizeof(escaped));
+            if (i > 0) httpd_resp_sendstr_chunk(req, ",");
+            httpd_resp_sendstr_chunk(req, "\"");
+            httpd_resp_sendstr_chunk(req, escaped);
+            httpd_resp_sendstr_chunk(req, "\"");
+        }
+        xSemaphoreGive(log_mutex);
+    }
+
+    httpd_resp_sendstr_chunk(req, "]");
+    httpd_resp_sendstr_chunk(req, NULL);
+    return ESP_OK;
+}
+
+/* ═══════════════ GET / — UPS Dashboard (STA mode) ═══════════════ */
+
+static esp_err_t dashboard_handler(httpd_req_t *req)
+{
+    set_no_cache(req);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+
+    send_page_header(req, "APC UPS Dashboard", "/", false);
+
+    /* Hero status banner */
+    httpd_resp_sendstr_chunk(req,
+        "<div id='hero' class='hero st-off' role='status' aria-live='polite'>"
+        "<div class='hero-ico' aria-hidden='true'>"
+        "<svg width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='#38B6FF' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>"
+        "<path d='M13 2L3 14h9l-1 8 10-12h-9l1-8z'/></svg></div>"
+        "<div class='hero-main'>"
+        "<div id='hero_st' class='hero-st'>Loading UPS...</div>"
+        "<div id='hero_sub' class='hero-sub'>Connecting to telemetry endpoint</div>"
+        "</div>"
+        "<button type='button' id='btn_pause' class='btn-sec btn-sm' onclick='togglePause()'>Pause</button>"
+        "</div>");
+
+    /* Live status strip */
+    httpd_resp_sendstr_chunk(req,
+        "<div class='strip'>"
+        "<span class='pill'><span id='d_wifi' class='dot dim'></span><span id='p_wifi'>WiFi: --</span></span>"
+        "<span class='pill'><span id='d_mqtt' class='dot dim'></span><span id='p_mqtt'>MQTT: --</span></span>"
+        "<span class='pill'><span id='d_usb' class='dot dim'></span><span id='p_usb'>UPS: --</span></span>"
+        "</div>");
+
+    /* Semi-circular SVG gauges */
+    httpd_resp_sendstr_chunk(req,
+        "<div class='gauges'>"
+        "<div class='gauge'>"
+        "<svg viewBox='0 0 140 80' role='img' aria-label='Battery charge gauge'>"
+        "<path d='M14 72A56 56 0 0 1 126 72' fill='none' stroke='#16325F' stroke-width='12' stroke-linecap='round'/>"
+        "<path id='g_bat_arc' class='g-arc' d='M14 72A56 56 0 0 1 126 72' fill='none' stroke='#34D399' stroke-width='12' stroke-linecap='round' stroke-dasharray='175.93' stroke-dashoffset='175.93'/>"
+        "</svg>"
+        "<div id='g_bat_val' class='g-val'>--%</div>"
+        "<div class='g-lbl'>Battery Charge</div>"
+        "<div id='g_bat_sub' class='g-sub'>--</div>"
+        "</div>"
+        "<div class='gauge'>"
+        "<svg viewBox='0 0 140 80' role='img' aria-label='UPS load gauge'>"
+        "<path d='M14 72A56 56 0 0 1 126 72' fill='none' stroke='#16325F' stroke-width='12' stroke-linecap='round'/>"
+        "<path id='g_load_arc' class='g-arc' d='M14 72A56 56 0 0 1 126 72' fill='none' stroke='#38B6FF' stroke-width='12' stroke-linecap='round' stroke-dasharray='175.93' stroke-dashoffset='175.93'/>"
+        "</svg>"
+        "<div id='g_load_val' class='g-val'>--%</div>"
+        "<div class='g-lbl'>UPS Load</div>"
+        "<div id='g_load_sub' class='g-sub'>--</div>"
+        "</div>"
+        "</div>");
+
+    /* 4 KPI cards */
+    httpd_resp_sendstr_chunk(req,
+        "<div class='kpis'>"
+        "<div class='kpi'><div class='kpi-lbl'>Runtime</div><div id='k_rt' class='kpi-val'>--</div><div id='k_rt_s' class='kpi-sub'>--</div></div>"
+        "<div class='kpi'><div class='kpi-lbl'>Input Voltage</div><div id='k_vin' class='kpi-val'>--</div><div id='k_vin_s' class='kpi-sub'>--</div></div>"
+        "<div class='kpi'><div class='kpi-lbl'>Battery Voltage</div><div id='k_vb' class='kpi-val'>--</div><div id='k_vb_s' class='kpi-sub'>--</div></div>"
+        "<div class='kpi'><div class='kpi-lbl' id='k_p_lbl'>Power</div><div id='k_p' class='kpi-val'>--</div><div id='k_p_s' class='kpi-sub'>--</div></div>"
+        "</div>");
+
+    /* Trend chart 1: Battery & Load (60 min) */
+    httpd_resp_sendstr_chunk(req,
+        "<div class='card'><h2>Battery &amp; Load (60 min)</h2>"
+        "<svg id='ch_bl' class='chart-svg' viewBox='0 0 360 140' role='img' aria-label='Battery charge and UPS load trend over 60 minutes'></svg>"
+        "<div class='chart-leg'>"
+        "<span><i class='sw'></i>Battery %</span>"
+        "<span><i class='sw dash'></i>Load %</span>"
+        "<span id='ch_bl_meta' class='muted' style='margin-left:auto'>--</span>"
+        "</div></div>");
+
+    /* Trend chart 2: Input Voltage (60 min) */
+    httpd_resp_sendstr_chunk(req,
+        "<div class='card'><h2>Input Voltage (60 min)</h2>"
+        "<svg id='ch_vin' class='chart-svg' viewBox='0 0 360 140' role='img' aria-label='Input voltage trend over 60 minutes'></svg>"
+        "<div class='chart-leg'>"
+        "<span><i class='sw' style='border-top-color:var(--ok)'></i>Input V</span>"
+        "<span><i class='sw ref'></i>Nominal V</span>"
+        "<span id='ch_vin_meta' class='muted' style='margin-left:auto'>--</span>"
+        "</div></div>");
+
+    /* Accessible fallback table */
+    httpd_resp_sendstr_chunk(req,
+        "<details class='adv'><summary>Detailed Values</summary>"
+        "<table style='margin-top:8px'><tbody id='det_body'><tr><td class='muted'>Waiting for UPS data...</td></tr></tbody></table>"
+        "</details>");
+
+    /* UPS Identity card */
+    httpd_resp_sendstr_chunk(req,
+        "<div class='card'><h2>UPS Identity</h2>"
+        "<table>"
+        "<tr><th>Model</th><td id='id_model' class='val'>--</td></tr>"
+        "<tr><th>Manufacturer</th><td id='id_mfg' class='val'>--</td></tr>"
+        "<tr><th>Serial</th><td id='id_ser' class='val'>--</td></tr>"
+        "<tr><th>UPS Firmware</th><td id='id_fw' class='val'>--</td></tr>"
+        "<tr><th>Battery Chemistry</th><td id='id_chem' class='val'>--</td></tr>"
+        "<tr><th>Beeper</th><td id='id_beep' class='val'>--</td></tr>"
+        "</table></div>");
+
+    /* Client-side dashboard renderer (pure inline SVG, zero external deps) */
+    httpd_resp_sendstr_chunk(req,
+        "<script>"
+        "var paused=false,ARC=175.93,pollTimer=null;"
+        "function $(id){return document.getElementById(id);}"
+        "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}"
+        "function setArc(id,pct,color){"
+        "var el=$(id),p=Math.max(0,Math.min(100,isNaN(pct)?0:pct));"
+        "el.setAttribute('stroke-dashoffset',(ARC*(1-p/100)).toFixed(2));"
+        "el.setAttribute('stroke',color);}"
+        "function setPill(dotId,txtId,cls,txt){"
+        "$(dotId).className='dot '+cls;$(txtId).textContent=txt;}"
+        "function drawBL(hist){"
+        "var W=360,H=140,L=34,R=10,T=12,B=22,pw=W-L-R,ph=H-T-B,o=[];"
+        "[0,50,100].forEach(function(v){var y=T+ph*(1-v/100);"
+        "o.push(\"<line x1='\"+L+\"' y1='\"+y.toFixed(1)+\"' x2='\"+(W-R)+\"' y2='\"+y.toFixed(1)+\"' stroke='#1B4079' stroke-width='1' stroke-dasharray='2 3'/>\");"
+        "o.push(\"<text x='\"+(L-5)+\"' y='\"+(y+3.5).toFixed(1)+\"' fill='#8BA6CC' font-size='9' text-anchor='end'>\"+v+\"%</text>\");});"
+        "if(!hist||hist.length<2){"
+        "o.push(\"<text x='\"+(L+pw/2)+\"' y='\"+(T+ph/2)+\"' fill='#8BA6CC' font-size='11' text-anchor='middle'>Collecting 60-min history (1 pt/min)...</text>\");"
+        "if(hist&&hist.length===1){var bx=L+pw/2,by=T+ph*(1-hist[0][1]/100),ly=T+ph*(1-hist[0][2]/100);"
+        "o.push(\"<circle cx='\"+bx+\"' cy='\"+by.toFixed(1)+\"' r='3.5' fill='#38B6FF'/>\");"
+        "o.push(\"<circle cx='\"+bx+\"' cy='\"+ly.toFixed(1)+\"' r='3.5' fill='#FF9100'/>\");}"
+        "$('ch_bl').innerHTML=o.join('');$('ch_bl_meta').textContent=(hist?hist.length:0)+' pts';return;}"
+        "var n=hist.length,bp=[],lp=[];"
+        "for(var i=0;i<n;i++){var x=L+(pw*i)/(n-1);"
+        "bp.push(x.toFixed(1)+','+(T+ph*(1-hist[i][1]/100)).toFixed(1));"
+        "lp.push(x.toFixed(1)+','+(T+ph*(1-hist[i][2]/100)).toFixed(1));}"
+        "var base=(T+ph).toFixed(1);"
+        "o.push(\"<polygon points='\"+L+','+base+' '+bp.join(' ')+' '+(W-R)+','+base+\"' fill='rgba(56,182,255,0.14)'/>\");"
+        "o.push(\"<polyline points='\"+bp.join(' ')+\"' fill='none' stroke='#38B6FF' stroke-width='2.2' stroke-linejoin='round'/>\");"
+        "o.push(\"<polyline points='\"+lp.join(' ')+\"' fill='none' stroke='#FF9100' stroke-width='2' stroke-dasharray='5 4' stroke-linejoin='round'/>\");"
+        "var ageMin=Math.max(1,Math.round((hist[n-1][0]-hist[0][0])/60));"
+        "o.push(\"<text x='\"+L+\"' y='\"+(H-6)+\"' fill='#8BA6CC' font-size='9'>-\"+ageMin+\"m</text>\");"
+        "o.push(\"<text x='\"+(W-R)+\"' y='\"+(H-6)+\"' fill='#8BA6CC' font-size='9' text-anchor='end'>now</text>\");"
+        "$('ch_bl').innerHTML=o.join('');$('ch_bl_meta').textContent=n+' pts ('+ageMin+'m)';}"
+        "function drawVin(hist,nom){"
+        "var W=360,H=140,L=34,R=10,T=12,B=22,pw=W-L-R,ph=H-T-B,o=[];"
+        "if(!hist||hist.length<2){"
+        "var cy=T+ph/2;"
+        "o.push(\"<line x1='\"+L+\"' y1='\"+cy+\"' x2='\"+(W-R)+\"' y2='\"+cy+\"' stroke='#1B4079' stroke-width='1' stroke-dasharray='2 3'/>\");"
+        "o.push(\"<text x='\"+(L+pw/2)+\"' y='\"+(cy-6)+\"' fill='#8BA6CC' font-size='11' text-anchor='middle'>Collecting 60-min history (1 pt/min)...</text>\");"
+        "$('ch_vin').innerHTML=o.join('');$('ch_vin_meta').textContent=(hist?hist.length:0)+' pts';return;}"
+        "var mn=1e9,mx=-1e9;hist.forEach(function(h){if(h[3]<mn)mn=h[3];if(h[3]>mx)mx=h[3];});"
+        "if(nom>0){if(nom<mn)mn=nom;if(nom>mx)mx=nom;}"
+        "var pad=Math.max(4,(mx-mn)*0.15);mn=Math.floor(mn-pad);mx=Math.ceil(mx+pad);if(mx<=mn)mx=mn+10;"
+        "[mn,Math.round((mn+mx)/2),mx].forEach(function(v){var y=T+ph*(1-(v-mn)/(mx-mn));"
+        "o.push(\"<line x1='\"+L+\"' y1='\"+y.toFixed(1)+\"' x2='\"+(W-R)+\"' y2='\"+y.toFixed(1)+\"' stroke='#1B4079' stroke-width='1' stroke-dasharray='2 3'/>\");"
+        "o.push(\"<text x='\"+(L-5)+\"' y='\"+(y+3.5).toFixed(1)+\"' fill='#8BA6CC' font-size='9' text-anchor='end'>\"+v+\"V</text>\");});"
+        "if(nom>0){var ny=T+ph*(1-(nom-mn)/(mx-mn));"
+        "o.push(\"<line x1='\"+L+\"' y1='\"+ny.toFixed(1)+\"' x2='\"+(W-R)+\"' y2='\"+ny.toFixed(1)+\"' stroke='#8BA6CC' stroke-width='1.2' stroke-dasharray='2 3'/>\");}"
+        "var n=hist.length,pts=[];"
+        "for(var i=0;i<n;i++){var x=L+(pw*i)/(n-1),y=T+ph*(1-(hist[i][3]-mn)/(mx-mn));"
+        "pts.push(x.toFixed(1)+','+y.toFixed(1));}"
+        "var base=(T+ph).toFixed(1);"
+        "o.push(\"<polygon points='\"+L+','+base+' '+pts.join(' ')+' '+(W-R)+','+base+\"' fill='rgba(52,211,153,0.14)'/>\");"
+        "o.push(\"<polyline points='\"+pts.join(' ')+\"' fill='none' stroke='#34D399' stroke-width='2.2' stroke-linejoin='round'/>\");"
+        "var ageMin=Math.max(1,Math.round((hist[n-1][0]-hist[0][0])/60));"
+        "o.push(\"<text x='\"+L+\"' y='\"+(H-6)+\"' fill='#8BA6CC' font-size='9'>-\"+ageMin+\"m</text>\");"
+        "o.push(\"<text x='\"+(W-R)+\"' y='\"+(H-6)+\"' fill='#8BA6CC' font-size='9' text-anchor='end'>now</text>\");"
+        "$('ch_vin').innerHTML=o.join('');$('ch_vin_meta').textContent='nom '+(nom>0?Math.round(nom)+'V':'--');}"
+        "function render(d){"
+        "var u=d.ups,w=d.wifi,mq=d.mqtt,now=new Date().toLocaleTimeString();"
+        "setPill('d_wifi','p_wifi',w.connected?'ok':'err',w.connected?('WiFi: '+w.ip+(w.rssi!==null?' ('+w.rssi+' dBm)':'')):'WiFi: Offline');"
+        "setPill('d_mqtt','p_mqtt',!mq.enabled?'dim':(mq.connected?'ok':'err'),!mq.enabled?'MQTT: Disabled':(mq.connected?'MQTT: Connected':'MQTT: Offline'));"
+        "setPill('d_usb','p_usb',d.usb.connected?'ok':'err',d.usb.connected?'UPS: Connected':'UPS: Disconnected');"
+        "$('id_model').textContent=u.model||'--';$('id_mfg').textContent=u.manufacturer||'--';"
+        "$('id_ser').textContent=u.serial||'--';$('id_fw').textContent=u.firmware||'--';"
+        "$('id_chem').textContent=u.chemistry||'--';$('id_beep').textContent=u.beeper||'--';"
+        "if(!d.valid){"
+        "$('hero').className='hero st-off';$('hero_st').textContent='UPS DISCONNECTED';"
+        "$('hero_sub').textContent='No valid HID telemetry · Updated '+now;"
+        "drawBL(d.history);drawVin(d.history,0);return;}"
+        "var hCls='st-ok',hTxt='ONLINE';"
+        "if(u.overload){hCls='st-err';hTxt='OVERLOAD';}"
+        "else if(u.low_battery){hCls='st-err';hTxt='LOW BATTERY';}"
+        "else if(u.discharging){hCls='st-warn';hTxt='ON BATTERY';}"
+        "else if(u.charging){hCls='st-warn';hTxt='CHARGING';}"
+        "else if(!u.online){hCls='st-off';hTxt=u.status||'UNKNOWN';}"
+        "$('hero').className='hero '+hCls;$('hero_st').textContent=hTxt;"
+        "$('hero_sub').textContent=(u.model||'APC UPS')+' · '+(u.status||hTxt)+' · '+now;"
+        "var bc=u.battery_charge>=50?'#34D399':(u.battery_charge>=20?'#FF9100':'#FF5A5F');"
+        "setArc('g_bat_arc',u.battery_charge,bc);"
+        "$('g_bat_val').textContent=Math.round(u.battery_charge)+'%';"
+        "$('g_bat_sub').textContent=u.charging?'Charging':(u.discharging?'Discharging':(u.low_battery?'Low battery':'Healthy'));"
+        "var lc=u.load_percent>=85?'#FF5A5F':(u.load_percent>=60?'#FF9100':'#38B6FF');"
+        "setArc('g_load_arc',u.load_percent,lc);"
+        "$('g_load_val').textContent=Math.round(u.load_percent)+'%';"
+        "var estW=u.nominal_power>0?Math.round(u.nominal_power*u.load_percent/100):0;"
+        "$('g_load_sub').textContent=u.nominal_power>0?(estW+' W / '+Math.round(u.nominal_power)+' W'):'Load level';"
+        "$('k_rt').textContent=Math.round(u.battery_runtime/60)+' min';"
+        "$('k_rt_s').textContent=Math.round(u.battery_runtime)+' s remaining';"
+        "$('k_vin').textContent=Math.round(u.input_voltage)+' V';"
+        "$('k_vin_s').textContent=(u.input_voltage_nominal>0?'Nom '+Math.round(u.input_voltage_nominal)+' V':'')+(u.transfer_low>0&&u.transfer_high>0?' ('+Math.round(u.transfer_low)+'-'+Math.round(u.transfer_high)+' V)':'');"
+        "$('k_vb').textContent=u.battery_voltage.toFixed(1)+' V';"
+        "$('k_vb_s').textContent=u.battery_voltage_nominal>0?('Nom '+u.battery_voltage_nominal.toFixed(1)+' V'):'Battery bus';"
+        "if(u.nominal_power>0){$('k_p_lbl').textContent='Est. Power';$('k_p').textContent=estW+' W';$('k_p_s').textContent='of '+Math.round(u.nominal_power)+' W';}"
+        "else{$('k_p_lbl').textContent='Beeper';$('k_p').textContent=u.beeper||'--';$('k_p_s').textContent='Alarm control';}"
+        "drawBL(d.history);drawVin(d.history,u.input_voltage_nominal);"
+        "var rows=[['Status',u.status],['Battery Charge',Math.round(u.battery_charge)+'%'],"
+        "['Battery Voltage',u.battery_voltage.toFixed(2)+' V'],['Runtime',Math.round(u.battery_runtime)+' s'],"
+        "['Input Voltage',u.input_voltage.toFixed(1)+' V'],['Load',Math.round(u.load_percent)+'%'],"
+        "['Nominal Power',u.nominal_power>0?Math.round(u.nominal_power)+' W':'--'],"
+        "['History Samples',(d.history?d.history.length:0)+' / 60']];"
+        "$('det_body').innerHTML=rows.map(function(r){return '<tr><th>'+esc(r[0])+'</th><td class=\"val\">'+esc(r[1])+'</td></tr>';}).join('');}"
+        "function fetchMetrics(){if(paused)return;"
+        "fetch('/api/metrics').then(function(r){return r.json();}).then(render).catch(function(){});}"
+        "function togglePause(){paused=!paused;$('btn_pause').textContent=paused?'Resume':'Pause';if(!paused)fetchMetrics();}"
+        "fetchMetrics();pollTimer=setInterval(fetchMetrics,5000);"
+        "</script>");
+
+    httpd_resp_sendstr_chunk(req, "</body></html>");
+    httpd_resp_sendstr_chunk(req, NULL);
+    return ESP_OK;
+}
+
+/* ═══════════════ GET /config — Configuration Page ═══════════════ */
+
+static esp_err_t config_page_handler(httpd_req_t *req)
 {
     set_no_cache(req);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     char buf[1536];
 
-    send_page_header(req, "APC UPS Bridge", "/", false);
+    send_page_header(req, "APC UPS Bridge", wifi_portal_active() ? "/" : "/config", false);
 
     /* Live status strip */
     httpd_resp_sendstr_chunk(req, "<div class='strip'>");
@@ -855,6 +1233,14 @@ static esp_err_t root_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t root_handler(httpd_req_t *req)
+{
+    if (wifi_portal_active()) {
+        return config_page_handler(req);
+    }
+    return dashboard_handler(req);
+}
+
 /* ═══════════════ GET /scan — nearby networks, JSON ═══════════════ */
 
 /* Hands back the cached scan JSON in portal mode; in STA mode ?refresh=1 runs
@@ -1023,7 +1409,7 @@ static esp_err_t status_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     char buf[1536];
 
-    send_page_header(req, "APC UPS Status", "/status", true);
+    send_page_header(req, "APC UPS Logs", "/status", false);
 
     /* UPS Metrics */
     ups_metrics_t m;
@@ -1153,7 +1539,12 @@ static esp_err_t status_handler(httpd_req_t *req)
 
     /* Serial Logs */
     httpd_resp_sendstr_chunk(req,
-        "<div class='card'><h2>Serial Logs</h2><pre id='logs'>");
+        "<div class='card'><div class='hdr-row' style='margin-bottom:10px;border-bottom:1px solid var(--line);padding-bottom:8px'>"
+        "<h2 style='margin:0;border:none;padding:0'>Serial Logs</h2>"
+        "<div class='log-bar' style='margin:0'>"
+        "<label class='chk'><input type='checkbox' id='log_auto' checked> Auto-scroll</label>"
+        "<button type='button' id='btn_log_pause' class='btn-sec btn-sm' onclick='toggleLogPause()'>Pause</button>"
+        "</div></div><pre id='logs'>");
 
     if (log_mutex && xSemaphoreTake(log_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         int start = (log_count < LOG_RING_SIZE) ? 0 : log_write_idx;
@@ -1171,7 +1562,19 @@ static esp_err_t status_handler(httpd_req_t *req)
 
     httpd_resp_sendstr_chunk(req,
         "</pre></div>"
-        "<script>var l=document.getElementById('logs');l.scrollTop=l.scrollHeight;</script>"
+        "<script>"
+        "var l=document.getElementById('logs'),lp=false;"
+        "l.scrollTop=l.scrollHeight;"
+        "function toggleLogPause(){"
+        "lp=!lp;document.getElementById('btn_log_pause').textContent=lp?'Resume':'Pause';"
+        "if(!lp)pollLogs();}"
+        "function pollLogs(){if(lp)return;"
+        "fetch('/api/logs').then(function(r){return r.json();}).then(function(lines){"
+        "l.textContent=lines.join('\\n')+'\\n';"
+        "if(document.getElementById('log_auto').checked)l.scrollTop=l.scrollHeight;"
+        "}).catch(function(){});}"
+        "setInterval(pollLogs,5000);"
+        "</script>"
         "</body></html>");
     httpd_resp_sendstr_chunk(req, NULL);
     return ESP_OK;
@@ -1968,19 +2371,25 @@ esp_err_t http_server_start(app_config_t *config)
         return err;
     }
 
-    const httpd_uri_t root_uri    = { .uri = "/",       .method = HTTP_GET,  .handler = root_handler           };
-    const httpd_uri_t status_uri  = { .uri = "/status", .method = HTTP_GET,  .handler = status_handler         };
-    const httpd_uri_t save_uri    = { .uri = "/save",   .method = HTTP_POST, .handler = save_handler           };
-    const httpd_uri_t ota_uri     = { .uri = "/ota",    .method = HTTP_POST, .handler = ota_post_handler       };
-    const httpd_uri_t led_get_uri = { .uri = "/led",    .method = HTTP_GET,  .handler = led_status_get_handler };
-    const httpd_uri_t led_pst_uri = { .uri = "/led",    .method = HTTP_POST, .handler = led_probe_post_handler };
-    const httpd_uri_t reboot_uri  = { .uri = "/reboot", .method = HTTP_POST, .handler = reboot_handler         };
-    const httpd_uri_t reset_uri   = { .uri = "/reset",  .method = HTTP_POST, .handler = factory_reset_handler  };
-    const httpd_uri_t hid_uri     = { .uri = "/hid",    .method = HTTP_GET,  .handler = hid_handler            };
-    const httpd_uri_t scan_uri    = { .uri = "/scan",   .method = HTTP_GET,  .handler = scan_handler           };
+    const httpd_uri_t root_uri    = { .uri = "/",            .method = HTTP_GET,  .handler = root_handler           };
+    const httpd_uri_t cfg_uri     = { .uri = "/config",      .method = HTTP_GET,  .handler = config_page_handler    };
+    const httpd_uri_t status_uri  = { .uri = "/status",      .method = HTTP_GET,  .handler = status_handler         };
+    const httpd_uri_t api_m_uri   = { .uri = "/api/metrics", .method = HTTP_GET,  .handler = api_metrics_handler    };
+    const httpd_uri_t api_l_uri   = { .uri = "/api/logs",    .method = HTTP_GET,  .handler = api_logs_handler       };
+    const httpd_uri_t save_uri    = { .uri = "/save",        .method = HTTP_POST, .handler = save_handler           };
+    const httpd_uri_t ota_uri     = { .uri = "/ota",         .method = HTTP_POST, .handler = ota_post_handler       };
+    const httpd_uri_t led_get_uri = { .uri = "/led",         .method = HTTP_GET,  .handler = led_status_get_handler };
+    const httpd_uri_t led_pst_uri = { .uri = "/led",         .method = HTTP_POST, .handler = led_probe_post_handler };
+    const httpd_uri_t reboot_uri  = { .uri = "/reboot",      .method = HTTP_POST, .handler = reboot_handler         };
+    const httpd_uri_t reset_uri   = { .uri = "/reset",       .method = HTTP_POST, .handler = factory_reset_handler  };
+    const httpd_uri_t hid_uri     = { .uri = "/hid",         .method = HTTP_GET,  .handler = hid_handler            };
+    const httpd_uri_t scan_uri    = { .uri = "/scan",        .method = HTTP_GET,  .handler = scan_handler           };
 
     httpd_register_uri_handler(server, &root_uri);
+    httpd_register_uri_handler(server, &cfg_uri);
     httpd_register_uri_handler(server, &status_uri);
+    httpd_register_uri_handler(server, &api_m_uri);
+    httpd_register_uri_handler(server, &api_l_uri);
     httpd_register_uri_handler(server, &hid_uri);
     httpd_register_uri_handler(server, &save_uri);
     httpd_register_uri_handler(server, &ota_uri);

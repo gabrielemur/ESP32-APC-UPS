@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
+#include "esp_timer.h"
 #include "nvs_flash.h"
 #include "mqtt_client.h"
 
@@ -17,6 +18,7 @@
 #include "mqtt_manager.h"
 #include "apc_hid_parser.h"
 #include "hid_debug.h"
+#include "metrics_history.h"
 #include "usb_host_manager.h"
 #include "http_server.h"
 #include "led_status.h"
@@ -24,6 +26,15 @@
 
 static const char *TAG = "main";
 static app_config_t app_config;
+
+static void metrics_sample_timer_cb(void *arg)
+{
+    (void)arg;
+    ups_metrics_t m;
+    if (apc_hid_get_metrics_snapshot(&m) && m.valid) {
+        metrics_history_sample_if_due(&m, (uint64_t)(esp_timer_get_time() / 1000));
+    }
+}
 
 static void publish_ha_discovery(void)
 {
@@ -344,9 +355,20 @@ void app_main(void)
                  running ? running->label : "?");
     }
 
-    // Initialize HID parser and debug ring lock
+    // Initialize HID parser, debug ring lock, and 60-min metrics history
     apc_hid_parser_init();
     hid_debug_init();
+    metrics_history_init();
+    {
+        esp_timer_handle_t hist_timer = NULL;
+        const esp_timer_create_args_t hist_args = {
+            .callback = &metrics_sample_timer_cb,
+            .name     = "metrics_hist",
+        };
+        if (esp_timer_create(&hist_args, &hist_timer) == ESP_OK) {
+            esp_timer_start_periodic(hist_timer, 15000000ULL); /* check every 15s; records every 60s */
+        }
+    }
 
     /* Starts in the slow red pulse; goes solid once WiFi is up. */
     led_status_init(app_config.led_enabled, app_config.led_gpio,

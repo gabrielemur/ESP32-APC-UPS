@@ -11,6 +11,7 @@
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
+#include "driver/gpio.h"
 #include "nvs_flash.h"
 #include "mqtt_client.h"
 
@@ -27,6 +28,74 @@
 
 static const char *TAG = "main";
 static app_config_t app_config;
+
+/* Factory reset via hardware button:
+ * On ESP32-S3, RST (EN) is hardwired to reset the chip, and holding BOOT
+ * (GPIO0) *while* releasing RST enters ROM download mode instead of booting
+ * this firmware. So the supported combo is: press & release RST (or power on),
+ * then hold BOOT for 5 seconds (also works at any time while running). */
+#define FACTORY_RESET_GPIO     GPIO_NUM_0
+#define FACTORY_RESET_HOLD_MS  5000
+#define FACTORY_RESET_POLL_MS  50
+
+static void boot_button_task(void *arg)
+{
+    (void)arg;
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << FACTORY_RESET_GPIO,
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+
+    uint32_t held_ms = 0;
+    bool showing_hold = false;
+
+    while (1) {
+        if (gpio_get_level(FACTORY_RESET_GPIO) == 0) {
+            held_ms += FACTORY_RESET_POLL_MS;
+
+            if (held_ms >= 200 && !showing_hold) {
+                showing_hold = true;
+                ESP_LOGW(TAG, "🔘 BOOT held — keep holding %ds for factory reset...",
+                         FACTORY_RESET_HOLD_MS / 1000);
+                led_status_set(LED_STATE_FACTORY_RESET_HOLD);
+            }
+
+            if (held_ms >= FACTORY_RESET_HOLD_MS) {
+                ESP_LOGW(TAG, "⚠️ Factory reset triggered via BOOT button!");
+                led_status_set(LED_STATE_FACTORY_RESET);
+
+                nvs_handle_t nvs;
+                esp_err_t err = nvs_open("config", NVS_READWRITE, &nvs);
+                if (err == ESP_OK) {
+                    err = nvs_erase_all(nvs);
+                    if (err == ESP_OK) err = nvs_commit(nvs);
+                    nvs_close(nvs);
+                }
+                if (err == ESP_OK) {
+                    ESP_LOGW(TAG, "✅ NVS config erased — rebooting into setup portal");
+                } else {
+                    ESP_LOGE(TAG, "❌ Factory reset NVS erase failed: %s", esp_err_to_name(err));
+                }
+
+                vTaskDelay(pdMS_TO_TICKS(1200));
+                esp_restart();
+            }
+        } else {
+            if (showing_hold) {
+                ESP_LOGI(TAG, "🔘 BOOT released early — factory reset cancelled");
+                led_status_set(wifi_is_connected() ? LED_STATE_WIFI_UP : LED_STATE_WIFI_DOWN);
+                showing_hold = false;
+            }
+            held_ms = 0;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(FACTORY_RESET_POLL_MS));
+    }
+}
 
 static void metrics_sample_timer_cb(void *arg)
 {
@@ -371,10 +440,13 @@ void app_main(void)
         }
     }
 
-    /* Starts in the slow red pulse; goes solid once WiFi is up. */
+    /* Starts in the slow red pulse; goes 3x green flash + solid green once WiFi is up. */
     led_status_init(app_config.led_enabled, app_config.led_gpio,
                     app_config.led_ws2812, app_config.led_active_low);
     led_status_set(LED_STATE_WIFI_DOWN);
+
+    /* Monitor BOOT (GPIO0) for factory reset (hold 5s after RST or while running). */
+    xTaskCreate(boot_button_task, "boot_btn", 2560, NULL, 3, NULL);
 
     /* Two ways into the config portal: nothing was ever saved to NVS, or the
      * saved network refuses us for WIFI_MAX_RETRY attempts. */
@@ -435,7 +507,7 @@ void app_main(void)
         return;   /* unprovisioned portal stays up indefinitely; saving reboots the device */
     }
 
-    led_status_set(LED_STATE_WIFI_UP);   /* solid red: joined */
+    led_status_set(LED_STATE_WIFI_UP);   /* 3x green flash, then solid green */
 
     // Start mDNS (.local) if enabled (also sets STA netif hostname)
     mdns_manager_apply(app_config.mdns_enabled, app_config.mdns_hostname, app_config.device_name);

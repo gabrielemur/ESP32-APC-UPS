@@ -14,9 +14,21 @@ static const char *TAG = "led_status";
 
 /* Dim on purpose: these WS2812s are painfully bright at full scale, and this
  * sits on a UPS that probably lives in a bedroom or an office corner. */
-#define RED_R 40
-#define RED_G 0
-#define RED_B 0
+#define RED_R   40
+#define RED_G   0
+#define RED_B   0
+
+#define GREEN_R 0
+#define GREEN_G 40
+#define GREEN_B 0
+
+#define AMBER_R 40
+#define AMBER_G 20
+#define AMBER_B 0
+
+#define RESET_R 40
+#define RESET_G 0
+#define RESET_B 40
 
 static volatile led_state_t s_state     = LED_STATE_WIFI_DOWN;
 static volatile bool        s_test_mode = false;
@@ -158,6 +170,8 @@ static void led_task(void *arg)
 {
     (void)arg;
     bool phase = false;
+    led_state_t last_state = LED_STATE_WIFI_DOWN;
+    int wifi_up_flashes = 0;
 
     while (1) {
         if (s_test_mode) {
@@ -171,10 +185,41 @@ static void led_task(void *arg)
             continue;
         }
 
-        switch (s_state) {
+        led_state_t st = s_state;
+        if (st != last_state) {
+            phase = false;
+            if (st == LED_STATE_WIFI_UP) {
+                wifi_up_flashes = 3; /* 3 quick green confirmation flashes */
+            }
+            last_state = st;
+        }
+
+        switch (st) {
         case LED_STATE_WIFI_UP:
-            led_write(true);                       /* solid */
-            vTaskDelay(pdMS_TO_TICKS(200));
+            if (wifi_up_flashes > 0) {
+                led_write_rgb(GREEN_R, GREEN_G, GREEN_B);
+                vTaskDelay(pdMS_TO_TICKS(120));
+                led_write_rgb(0, 0, 0);
+                vTaskDelay(pdMS_TO_TICKS(120));
+                wifi_up_flashes--;
+            } else {
+                led_write_rgb(GREEN_R, GREEN_G, GREEN_B); /* solid green */
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
+            break;
+
+        case LED_STATE_FACTORY_RESET_HOLD:
+            phase = !phase;
+            if (phase) led_write_rgb(AMBER_R, AMBER_G, AMBER_B);
+            else       led_write_rgb(0, 0, 0);
+            vTaskDelay(pdMS_TO_TICKS(150));
+            break;
+
+        case LED_STATE_FACTORY_RESET:
+            phase = !phase;
+            if (phase) led_write_rgb(RESET_R, RESET_G, RESET_B);
+            else       led_write_rgb(0, 0, 0);
+            vTaskDelay(pdMS_TO_TICKS(80));
             break;
 
         case LED_STATE_WIFI_DOWN:

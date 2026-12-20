@@ -62,6 +62,25 @@ static void retry_timer_cb(void *arg)
  * while still in STA-only mode, before the AP is brought up. */
 static esp_err_t do_scan_and_cache(void);
 
+static const char *wifi_disconnect_reason_str(uint8_t reason)
+{
+    switch (reason) {
+        case WIFI_REASON_AUTH_EXPIRE:              return "AUTH_EXPIRE";
+        case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:   return "4WAY_HANDSHAKE_TIMEOUT (check password)";
+        case WIFI_REASON_BEACON_TIMEOUT:           return "BEACON_TIMEOUT";
+        case WIFI_REASON_NO_AP_FOUND:              return "NO_AP_FOUND (2.4GHz only / channel / hidden?)";
+        case WIFI_REASON_AUTH_FAIL:                return "AUTH_FAIL (check password/WPA3)";
+        case WIFI_REASON_ASSOC_FAIL:               return "ASSOC_FAIL";
+        case WIFI_REASON_HANDSHAKE_TIMEOUT:        return "HANDSHAKE_TIMEOUT (check password)";
+        case WIFI_REASON_CONNECTION_FAIL:          return "CONNECTION_FAIL";
+        case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+            return "NO_COMPATIBLE_SECURITY (WPA3/PMF mismatch)";
+        case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+            return "AUTHMODE_THRESHOLD";
+        default:                                   return "OTHER";
+    }
+}
+
 static void event_handler(void* arg, esp_event_base_t event_base,
                          int32_t event_id, void* event_data)
 {
@@ -69,6 +88,9 @@ static void event_handler(void* arg, esp_event_base_t event_base,
         esp_wifi_connect();
 
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *disc =
+            (const wifi_event_sta_disconnected_t *)event_data;
+        uint8_t reason = disc ? disc->reason : 0;
         xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
 
         /* Once the portal is up we stop hammering the STA interface. */
@@ -77,7 +99,9 @@ static void event_handler(void* arg, esp_event_base_t event_base,
         if (s_ever_connected) {
             s_backoff_ms = s_backoff_ms ? s_backoff_ms * 2 : WIFI_BACKOFF_MIN_MS;
             if (s_backoff_ms > WIFI_BACKOFF_MAX_MS) s_backoff_ms = WIFI_BACKOFF_MAX_MS;
-            ESP_LOGW(TAG, "WiFi lost, reconnecting in %lu s", (unsigned long) (s_backoff_ms / 1000));
+            ESP_LOGW(TAG, "WiFi lost (reason=%u: %s), reconnecting in %lu s",
+                     (unsigned)reason, wifi_disconnect_reason_str(reason),
+                     (unsigned long) (s_backoff_ms / 1000));
             esp_timer_stop(s_retry_timer);   /* not running is fine */
             esp_timer_start_once(s_retry_timer, (uint64_t) s_backoff_ms * 1000ULL);
             return;
@@ -85,12 +109,14 @@ static void event_handler(void* arg, esp_event_base_t event_base,
 
         if (s_retry_num < WIFI_MAX_RETRY) {
             s_retry_num++;
-            ESP_LOGW(TAG, "WiFi disconnected, retry %d/%d in %d ms...",
+            ESP_LOGW(TAG, "WiFi disconnected (reason=%u: %s), retry %d/%d in %d ms...",
+                     (unsigned)reason, wifi_disconnect_reason_str(reason),
                      s_retry_num, WIFI_MAX_RETRY, WIFI_BOOT_RETRY_DELAY_MS);
             esp_timer_stop(s_retry_timer);   /* not running is fine */
             esp_timer_start_once(s_retry_timer, (uint64_t)WIFI_BOOT_RETRY_DELAY_MS * 1000ULL);
         } else {
-            ESP_LOGE(TAG, "❌ Giving up after %d attempts", WIFI_MAX_RETRY);
+            ESP_LOGE(TAG, "❌ Giving up after %d attempts (last reason=%u: %s)",
+                     WIFI_MAX_RETRY, (unsigned)reason, wifi_disconnect_reason_str(reason));
             xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
         }
 
@@ -169,7 +195,16 @@ esp_err_t wifi_connect_sta(const char *ssid, const char *password)
 
     wifi_config_t wifi_config = {
         .sta = {
+            .scan_method = WIFI_ALL_CHANNEL_SCAN,
+            .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
             .threshold.authmode = WIFI_AUTH_OPEN,
+            .pmf_cfg = {
+                .capable = true,
+                .required = false,
+            },
+#ifdef CONFIG_ESP_WIFI_ENABLE_WPA3_SAE
+            .sae_pwe_h2e = WPA3_SAE_PWE_BOTH,
+#endif
         },
     };
     size_t ssid_len = strnlen(ssid, sizeof(wifi_config.sta.ssid));

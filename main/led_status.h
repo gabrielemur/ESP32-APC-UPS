@@ -10,8 +10,10 @@
  * be identified without reflashing. */
 
 typedef enum {
-    LED_STATE_WIFI_DOWN = 0,  /* slow red pulse: connecting, or portal is up */
-    LED_STATE_WIFI_UP,        /* solid red: joined the network */
+    LED_STATE_WIFI_DOWN = 0,       /* slow red blink: connecting, or portal is up */
+    LED_STATE_WIFI_UP,             /* 3 quick green flashes, then solid green */
+    LED_STATE_FACTORY_RESET_HOLD,  /* fast amber blink: BOOT held for reset */
+    LED_STATE_FACTORY_RESET,       /* rapid magenta blink: erasing & rebooting */
 } led_state_t;
 
 esp_err_t led_status_init(bool enabled, int gpio, bool ws2812, bool active_low);

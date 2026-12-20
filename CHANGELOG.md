@@ -1,5 +1,18 @@
 # Changelog
 
+## v2026.12.3-gmg
+
+*2026-12-20 — Status LED states, BOOT factory reset hold, and Wi-Fi disconnect reason logging*
+
+### Features & Diagnostics
+- **Green Wi-Fi LED & factory reset visual feedback** (`led_status.c`, `led_status.h`, `main.c`): `LED_STATE_WIFI_UP` now flashes green 3 times then stays solid green; added `LED_STATE_FACTORY_RESET_HOLD` (fast amber blink while holding `BOOT`) and `LED_STATE_FACTORY_RESET` (rapid magenta blink while erasing and rebooting).
+- **Wi-Fi disconnect reason logging** (`wifi_manager.c`): added `wifi_disconnect_reason_str()` to log human-readable disconnect reasons on `WIFI_EVENT_STA_DISCONNECTED` (using `WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY` for ESP-IDF v5.3.4 compatibility).
+
+### Build Artifacts (`2026.12.3-gmg`, ESP32-S3 4 MB A/B OTA)
+- **`esp-apc-2026.12.3-gmg-factory.bin`** (first USB install / full flash at `0x0`, includes rollback-enabled bootloader + A/B partition table + app): `1,317,600 B` (`0x141ae0`) — SHA-256 `7730a119f083d4e84aaf0e24cfb08651d84587a5282ea933488c3b5e94156507`
+- **`esp-apc-2026.12.3-gmg-ota.bin`** (OTA app update via Web UI / `curl`): `1,186,528 B` (`0x121ae0`, 40% free in `0x1e0000` OTA slot) — SHA-256 `f75d033adf5a7700e7c1b5c6c8f6e78b4ba6cbaa8507972d01bd1eb6ad989f44`
+- **`SHA256SUMS.txt`**: SHA-256 checksums for both binaries
+
 ## v2026.12.2-gmg
 
 *2026-12-20 — mDNS `.local` support & `UPS-XXXX` default friendly name*

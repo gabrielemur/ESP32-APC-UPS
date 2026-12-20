@@ -189,7 +189,8 @@ All settings are saved in NVS and preserved across OTA updates:
 |---|---|
 | **Wi-Fi Network & Password** | Cached scan runs before AP startup; on-demand scan is available in STA mode; `10` failed boot retries fall back to SoftAP |
 | **MQTT Broker URL & Auth** | e.g., `mqtt://192.168.1.100` (optional username/password; blank URL disables MQTT safely without boot-looping) |
-| **Friendly Name** | Home Assistant device display name (blank = `APC UPS (MAC)`) |
+| **Friendly Name** | Home Assistant device display name (blank = `UPS-XXXX`, last 4 hex chars of MAC) |
+| **mDNS (`.local`)** | Optional local hostname advertisement (`http://<hostname>.local/`, enabled by default; blank = normalized Friendly Name / `ups-xxxx`) |
 | **Device ID Slug** | MQTT device ID `apc_ups_<slug>` (blank = MAC address) |
 | **Publish Interval** | `5` to `300` seconds (default `60`) |
 | **Status LED** | Board presets (`GPIO 48`, `GPIO 38`, `GPIO 21`, `Disabled`, `Custom`), driver mode (`WS2812 RGB`, `Plain GPIO active high/low`, `Disabled`), live 3 s test, and safe GPIO validation. Blinks dim red every `1s` when Wi-Fi is down or portal is active, and stays solid dim red when connected |
@@ -307,7 +308,7 @@ Build outputs:
 - `build/merged.bin` — **factory image** (flash at `0x0`)
 - `build/apc_usb_mqtt_bridge.bin` — **OTA image** (upload to `/ota`)
 
-Versioning in [main/version.h](main/version.h) uses CalVer with a `-gmg` suffix (e.g., `2026.12.1-gmg`), extracted automatically by [CMakeLists.txt](CMakeLists.txt) into `PROJECT_VER`.
+Versioning in [main/version.h](main/version.h) uses CalVer with a `-gmg` suffix (e.g., `2026.12.2-gmg`), extracted automatically by [CMakeLists.txt](CMakeLists.txt) into `PROJECT_VER`.
 
 <details>
 <summary><strong>Host-side unit tests &amp; HID capture replay</strong></summary>

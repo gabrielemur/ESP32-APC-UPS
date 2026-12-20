@@ -1,5 +1,18 @@
 # Changelog
 
+## v2026.12.2-gmg
+
+*2026-12-20 — mDNS `.local` support & `UPS-XXXX` default friendly name*
+
+### Features
+- **mDNS (`.local`) hostname support** (`mdns_manager.c`, `mdns_manager.h`, `idf_component.yml`, `dependencies.lock`, `main.c`, `http_server.c`, `http_server.h`): added `espressif/mdns` (`^1.4.0`, resolved `1.16.1`) with RFC 1123 hostname sanitization, STA netif hostname assignment, and runtime Web UI / NVS configuration (`mdns_enabled`, `mdns_hostname`).
+- **Default Friendly Name (`UPS-XXXX`)** (`mdns_manager.c`, `mqtt_manager.c`, `mqtt_manager.h`, `http_server.h`): changed the default Home Assistant display name when left blank from `APC UPS (MAC)` to `UPS-XXXX` (last 4 uppercase hex chars of MAC), matching the normalized default mDNS hostname (`ups-xxxx.local`).
+
+### Build Artifacts (`2026.12.2-gmg`, ESP32-S3 4 MB A/B OTA)
+- **`esp-apc-2026.12.2-gmg-factory.bin`** (first USB install / full flash at `0x0`, includes rollback-enabled bootloader + A/B partition table + app): `1,315,936 B` (`0x141460`) — SHA-256 `6f88d4cbb49219703832832be23c7b7aecc8bd80825a04fe74b25b38f3c22885`
+- **`esp-apc-2026.12.2-gmg-ota.bin`** (OTA app update via Web UI / `curl`): `1,184,864 B` (`0x121460`, 40% free in `0x1e0000` OTA slot) — SHA-256 `66137d08643157968ac834aca674f21be1300d425939e9d40c6fb5f5e6bbb0e1`
+- **`SHA256SUMS.txt`**: SHA-256 checksums for both binaries
+
 ## v2026.12.1-gmg
 
 *2026-12-19 — UPS Dashboard UI, metrics history, live logs, and documentation update*

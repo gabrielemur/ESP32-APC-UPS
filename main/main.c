@@ -21,6 +21,7 @@
 #include "metrics_history.h"
 #include "usb_host_manager.h"
 #include "http_server.h"
+#include "mdns_manager.h"
 #include "led_status.h"
 #include "version.h"
 
@@ -436,6 +437,9 @@ void app_main(void)
 
     led_status_set(LED_STATE_WIFI_UP);   /* solid red: joined */
 
+    // Start mDNS (.local) if enabled (also sets STA netif hostname)
+    mdns_manager_apply(app_config.mdns_enabled, app_config.mdns_hostname, app_config.device_name);
+
     // Start HTTP server (config UI + status/logs)
     ESP_LOGI(TAG, "🌐 Starting HTTP server...");
     esp_err_t http_err = http_server_start(&app_config);
@@ -481,6 +485,9 @@ void app_main(void)
     ESP_LOGI(TAG, "MQTT Broker: %s",
              app_config.mqtt_url[0] ? app_config.mqtt_url : "(disabled - configure via Web UI)");
     ESP_LOGI(TAG, "🌐 Web UI: http://<device-ip>/  Status: http://<device-ip>/status");
+    if (mdns_manager_is_active()) {
+        ESP_LOGI(TAG, "🌐 mDNS:   http://%s.local/", mdns_manager_get_hostname());
+    }
 #ifdef DISABLE_USB_HOST
     ESP_LOGW(TAG, "🐛 DEBUG MODE: USB Host disabled, using simulated data only");
 #endif

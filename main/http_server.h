@@ -14,7 +14,10 @@ typedef struct {
     uint32_t publish_interval_ms;
     /* Optional identity overrides (blank = MAC-derived defaults) */
     char device_slug[32];   /* becomes device id "apc_ups_<slug>"; blank => MAC */
-    char device_name[64];   /* HA device display name; blank => "APC UPS (MAC)" */
+    char device_name[64];   /* HA device display name; blank => "UPS-XXXX" */
+    /* mDNS (.local) configuration */
+    bool mdns_enabled;      /* default true */
+    char mdns_hostname[64]; /* optional override; blank => normalized device_name / "ups-xxxx" */
     /* Runtime status LED config (persisted in NVS for single-build portability) */
     bool   led_enabled;
     int8_t led_gpio;

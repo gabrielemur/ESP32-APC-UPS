@@ -1,4 +1,5 @@
 #include "http_server.h"
+#include "mdns_manager.h"
 #include "apc_hid_parser.h"
 #include "hid_debug.h"
 #include "hid_pdc.h"
@@ -222,7 +223,9 @@ esp_err_t config_load(app_config_t *config)
         config->publish_interval_ms = 60000;
     }
     config->device_slug[0] = '\0';   /* blank => MAC-derived id */
-    config->device_name[0] = '\0';   /* blank => "APC UPS (MAC)" */
+    config->device_name[0] = '\0';   /* blank => "UPS-XXXX" */
+    config->mdns_enabled = true;
+    config->mdns_hostname[0] = '\0'; /* blank => normalized device_name / "ups-xxxx" */
 #ifdef CONFIG_STATUS_LED_ENABLED
     config->led_enabled = true;
     config->led_gpio = CONFIG_STATUS_LED_GPIO;
@@ -268,8 +271,10 @@ esp_err_t config_load(app_config_t *config)
         }
         len = sizeof(config->device_slug); nvs_get_str(nvs, "dev_slug", config->device_slug, &len);
         len = sizeof(config->device_name); nvs_get_str(nvs, "dev_name", config->device_name, &len);
+        len = sizeof(config->mdns_hostname); nvs_get_str(nvs, "mdns_host", config->mdns_hostname, &len);
 
         uint8_t u8v = 0;
+        if (nvs_get_u8(nvs, "mdns_en", &u8v) == ESP_OK) config->mdns_enabled = (u8v != 0);
         if (nvs_get_u8(nvs, "led_en", &u8v) == ESP_OK) config->led_enabled = (u8v != 0);
         if (nvs_get_u8(nvs, "led_gpio", &u8v) == ESP_OK && led_status_pin_is_safe((int)u8v)) {
             config->led_gpio = (int8_t)u8v;
@@ -301,6 +306,8 @@ static esp_err_t config_save(const app_config_t *config)
     if (err == ESP_OK) err = nvs_set_u32(nvs, "pub_interval", config->publish_interval_ms);
     if (err == ESP_OK) err = nvs_set_str(nvs, "dev_slug", config->device_slug);
     if (err == ESP_OK) err = nvs_set_str(nvs, "dev_name", config->device_name);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "mdns_en",     config->mdns_enabled ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "mdns_host",   config->mdns_hostname);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "led_en",     config->led_enabled ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "led_gpio",   (uint8_t)config->led_gpio);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "led_ws",     config->led_ws2812 ? 1 : 0);
@@ -1010,37 +1017,73 @@ static esp_err_t config_page_handler(httpd_req_t *req)
     {
         uint8_t mac[6] = {0};
         esp_efuse_mac_get_default(mac);
-        char mac_colon[20], mac_hex[16];
+        char mac_colon[20], mac_hex[16], def_name[16], def_host[64], init_host[64];
         snprintf(mac_colon, sizeof(mac_colon), "%02X:%02X:%02X:%02X:%02X:%02X",
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
         snprintf(mac_hex, sizeof(mac_hex), "%02x%02x%02x%02x%02x%02x",
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        mdns_default_friendly_name(def_name, sizeof(def_name));
+        mdns_sanitize_hostname(def_host, sizeof(def_host), def_name);
+        mdns_resolve_hostname(init_host, sizeof(init_host),
+                              current_config->mdns_hostname, current_config->device_name);
 
-        char name_esc[384], slug_esc[64];
+        char name_esc[384], slug_esc[64], mdns_esc[128];
         html_escape(name_esc, current_config->device_name, sizeof(name_esc));
         html_escape(slug_esc, current_config->device_slug, sizeof(slug_esc));
+        html_escape(mdns_esc, current_config->mdns_hostname, sizeof(mdns_esc));
         const char *init_id = slug_esc[0] ? slug_esc : mac_hex;
 
         snprintf(buf, sizeof(buf),
-            "<div class='card'><h2>Device Identity</h2>"
+            "<div class='card'><h2>Device Identity &amp; mDNS</h2>"
             "<label for='device_name'>Friendly Name</label>"
-            "<input id='device_name' name='device_name' maxlength='63' placeholder='APC UPS (%s)' value='%s'>"
+            "<input id='device_name' name='device_name' maxlength='63' placeholder='%s' value='%s'>"
             "<label for='device_slug'>Device ID Slug</label>"
             "<input id='device_slug' name='device_slug' maxlength='23' placeholder='(MAC: %s)' "
                 "autocapitalize='off' autocorrect='off' spellcheck='false' value='%s'>"
             "<small class='hint'>MAC: <code>%s</code> &middot; MQTT Device ID: "
                 "<code id='id_preview'>apc_ups_%s</code><br>"
                 "Allowed: a-z, 0-9, _ and -. Leave blank to use the MAC address. "
-                "Changing this creates a new Home Assistant device.</small>"
-            "</div>"
-            "<script>var macHex='%s';"
+                "Changing this creates a new Home Assistant device.</small>",
+            def_name, name_esc, mac_hex, slug_esc, mac_colon, init_id);
+        httpd_resp_sendstr_chunk(req, buf);
+
+        snprintf(buf, sizeof(buf),
+            "<input type='hidden' name='mdns_present' value='1'>"
+            "<label class='chk' style='margin-top:14px'>"
+            "<input type='checkbox' id='mdns_enabled' name='mdns_enabled' value='1'%s> "
+            "Enable mDNS (<code>.local</code> address)</label>"
+            "<label for='mdns_hostname'>mDNS Hostname (optional)</label>"
+            "<input id='mdns_hostname' name='mdns_hostname' maxlength='63' placeholder='%s' "
+                "autocapitalize='off' autocorrect='off' spellcheck='false' value='%s'>"
+            "<small class='hint'>URL: <code id='mdns_preview'>%s</code><br>"
+                "Defaults to the normalized Friendly Name (lowercase, no spaces, a-z/0-9/- only) "
+                "or <code>%s</code> if empty.</small>"
+            "</div>",
+            current_config->mdns_enabled ? " checked" : "",
+            def_host, mdns_esc,
+            current_config->mdns_enabled ? init_host : "Disabled",
+            def_host);
+        httpd_resp_sendstr_chunk(req, buf);
+
+        snprintf(buf, sizeof(buf),
+            "<script>var macHex='%s',defHost='%s';", mac_hex, def_host);
+        httpd_resp_sendstr_chunk(req, buf);
+        httpd_resp_sendstr_chunk(req,
             "var slugIn=document.getElementById('device_slug'),idPrev=document.getElementById('id_preview');"
+            "var nameIn=document.getElementById('device_name'),mdnsEn=document.getElementById('mdns_enabled'),"
+            "mdnsIn=document.getElementById('mdns_hostname'),mdnsPrev=document.getElementById('mdns_preview');"
+            "function normHost(s){return (s||'').toLowerCase().replace(/[^a-z0-9-]/g,'').replace(/^-+|-+$/g,'').slice(0,63);}"
             "function updateIdPreview(){"
             "var s=slugIn.value.toLowerCase().replace(/[^a-z0-9_-]/g,'').slice(0,23);"
             "idPrev.textContent='apc_ups_'+(s||macHex);}"
-            "slugIn.oninput=updateIdPreview;updateIdPreview();</script>",
-            mac_colon, name_esc, mac_hex, slug_esc, mac_colon, init_id, mac_hex);
-        httpd_resp_sendstr_chunk(req, buf);
+            "function updateMdnsPreview(){"
+            "var en=mdnsEn.checked;mdnsIn.disabled=!en;"
+            "var h=normHost(mdnsIn.value)||normHost(nameIn.value)||defHost;"
+            "mdnsIn.placeholder=normHost(nameIn.value)||defHost;"
+            "mdnsPrev.textContent=en?('http://'+h+'.local/'):'Disabled';}"
+            "slugIn.oninput=updateIdPreview;nameIn.oninput=updateMdnsPreview;"
+            "mdnsIn.oninput=updateMdnsPreview;mdnsEn.onchange=updateMdnsPreview;"
+            "updateIdPreview();updateMdnsPreview();</script>");
     }
 
     /* Status LED (stored in NVS so one firmware binary works on any ESP32-S3 board) */
@@ -1520,6 +1563,19 @@ static esp_err_t status_handler(httpd_req_t *req)
             snprintf(buf, sizeof(buf),
                 "<tr><th>MQTT Broker</th><td class='val offline'>%s &mdash; Disconnected</td></tr>",
                 url_esc);
+        }
+        httpd_resp_sendstr_chunk(req, buf);
+
+        if (current_config->mdns_enabled) {
+            char mhost[64];
+            mdns_resolve_hostname(mhost, sizeof(mhost),
+                                  current_config->mdns_hostname, current_config->device_name);
+            snprintf(buf, sizeof(buf),
+                "<tr><th>mDNS Address</th><td class='val'><a href='http://%s.local/'>http://%s.local/</a></td></tr>",
+                mhost, mhost);
+        } else {
+            snprintf(buf, sizeof(buf),
+                "<tr><th>mDNS Address</th><td class='val'>Disabled</td></tr>");
         }
         httpd_resp_sendstr_chunk(req, buf);
 
@@ -2031,6 +2087,18 @@ static esp_err_t save_handler(httpd_req_t *req)
         sanitize_name(new_config.device_name, val, sizeof(new_config.device_name));
     }
 
+    if (get_form_value(body, "mdns_present", val, sizeof(val))) {
+        new_config.mdns_enabled = (get_form_value(body, "mdns_enabled", val, sizeof(val)) &&
+                                   strcmp(val, "1") == 0);
+    } else if (get_form_value(body, "mdns_enabled", val, sizeof(val))) {
+        new_config.mdns_enabled = (strcmp(val, "1") == 0);
+    }
+
+    if (get_form_value(body, "mdns_hostname", val, sizeof(val))) {
+        trim_whitespace(val);
+        mdns_sanitize_hostname(new_config.mdns_hostname, sizeof(new_config.mdns_hostname), val);
+    }
+
     if (get_form_value(body, "led_mode", val, sizeof(val))) {
         trim_whitespace(val);
         if (strcmp(val, "off") == 0) {
@@ -2207,6 +2275,8 @@ static esp_err_t factory_reset_handler(httpd_req_t *req)
     current_config->mqtt_pass[0] = '\0';
     current_config->device_slug[0] = '\0';
     current_config->device_name[0] = '\0';
+    current_config->mdns_enabled = true;
+    current_config->mdns_hostname[0] = '\0';
     current_config->provisioned = false;
 
     uint8_t mac[6] = {0};

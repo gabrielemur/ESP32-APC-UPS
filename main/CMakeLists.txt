@@ -11,6 +11,7 @@ idf_component_register(
         "http_server.c"
         "metrics_history.c"
         "dns_hijack.c"
+        "mdns_manager.c"
         "led_status.c"
     INCLUDE_DIRS
         "."
@@ -28,4 +29,5 @@ idf_component_register(
         esp_http_server
         app_update
         esp_partition
+        mdns
 )

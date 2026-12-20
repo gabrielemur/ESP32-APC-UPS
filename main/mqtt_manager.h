@@ -6,7 +6,7 @@
 
 /* id_slug: optional override; when non-empty the device id becomes "apc_ups_<slug>",
  *          otherwise it is derived from the MAC. device_name: optional HA display name,
- *          falls back to "APC UPS (MAC)" when empty. Pass NULL/"" to use defaults. */
+ *          falls back to "UPS-XXXX" (last 4 hex chars of MAC) when empty. Pass NULL/"" to use defaults. */
 esp_err_t mqtt_init(const char *broker_url, const char *username, const char *password,
                     const char *id_slug, const char *device_name);
 esp_err_t mqtt_publish_metric(const char *sensor_name, float value, const char *unit);

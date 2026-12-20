@@ -15,7 +15,7 @@ static bool mqtt_connected = false;
 static char device_id[48] = {0};
 static char mqtt_base_topic[96] = {0};
 static uint8_t device_mac[6] = {0};
-static char device_display_name[64] = {0};   // HA device.name; blank => "APC UPS (MAC)"
+static char device_display_name[64] = {0};   // HA device.name; blank => "UPS-XXXX"
 static char id_slug_override[32] = {0};       // blank => MAC-derived id
 
 // Generate unique device ID from slug override, else from MAC address
@@ -188,14 +188,13 @@ esp_err_t mqtt_publish_discovery(const char *sensor_name, const char *friendly_n
     // Discovery topic: homeassistant/sensor/<device_id>/<sensor_name>/config
     snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/%s/config", device_id, sensor_name);
 
-    // HA device display name: operator override, else "APC UPS (MAC)"
+    // HA device display name: operator override, else "UPS-XXXX" (last 4 hex chars of MAC)
     char dev_name[80];
     if (device_display_name[0] != '\0') {
         strlcpy(dev_name, device_display_name, sizeof(dev_name));
     } else {
-        snprintf(dev_name, sizeof(dev_name), "APC UPS (%02X:%02X:%02X:%02X:%02X:%02X)",
-                 device_mac[0], device_mac[1], device_mac[2],
-                 device_mac[3], device_mac[4], device_mac[5]);
+        snprintf(dev_name, sizeof(dev_name), "UPS-%02X%02X",
+                 device_mac[4], device_mac[5]);
     }
 
     ups_metrics_t ident;

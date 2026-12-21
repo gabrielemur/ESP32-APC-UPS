@@ -6,7 +6,7 @@
 
 Plug an ESP32-S3 into your UPS via USB OTG, complete a one-time setup in the captive Wi-Fi portal, and all 28 UPS telemetry entities appear automatically in Home Assistant via MQTT discovery.
 
-[![Release](https://img.shields.io/github/v/release/gmg-design/ESP32-APC-UPS?style=flat-square&color=0077FF&label=Release)](https://github.com/gmg-design/ESP32-APC-UPS/releases)
+[![Release](https://img.shields.io/github/v/release/gabrielemur/ESP32-APC-UPS?style=flat-square&color=0077FF&label=Release)](https://github.com/gabrielemur/ESP32-APC-UPS/releases)
 ![ESP32-S3](https://img.shields.io/badge/MCU-ESP32--S3-091B3A?style=flat-square&logo=espressif&logoColor=white)
 ![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v5.3%2B-0077FF?style=flat-square&logo=espressif&logoColor=white)
 ![Home Assistant](https://img.shields.io/badge/Home%20Assistant-MQTT%20Discovery-18BCF2?style=flat-square&logo=homeassistant&logoColor=white)
@@ -74,7 +74,7 @@ Plug an ESP32-S3 into your UPS via USB OTG, complete a one-time setup in the cap
 
 ## Quick Start
 
-1. Download **`esp-apc-<version>-factory.bin`** from [Releases](https://github.com/gmg-design/ESP32-APC-UPS/releases) and flash it at offset `0x0` using `esptool` (see the [step-by-step `esptool` flashing guide](docs/flashing-esptool.md)).
+1. Download **`esp-apc-<version>-factory.bin`** from [Releases](https://github.com/gabrielemur/ESP32-APC-UPS/releases) and flash it at offset `0x0` using `esptool` (see the [step-by-step `esptool` flashing guide](docs/flashing-esptool.md)).
 2. On first boot (no saved Wi-Fi SSID in NVS), the board starts an open SoftAP named **`APC-XXXX`** (last two bytes of its MAC address).
 3. Join `APC-XXXX` from a phone or PC — the captive portal opens automatically, or visit **`http://192.168.4.1/`**.
 4. Configure your **Wi-Fi**, **MQTT Broker URL** (e.g., `mqtt://192.168.1.100`), optional **Device Identity**, and your board's **Status LED** preset, then click **Save & Reboot**.
@@ -296,7 +296,7 @@ Discovery payloads are published under `homeassistant/sensor/<device_id>/<entity
 Requires **ESP-IDF v5.3 or later** (tested and CI-built on **`v5.3.4`**).
 
 ```bash
-git clone https://github.com/gmg-design/ESP32-APC-UPS.git
+git clone https://github.com/gabrielemur/ESP32-APC-UPS.git
 cd ESP32-APC-UPS
 source /path/to/esp-idf/export.sh
 

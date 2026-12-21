@@ -14,7 +14,7 @@ Step-by-step instructions to flash **ESP32 - APC UPS** onto an ESP32-S3 board ov
 - **Python 3** installed (`python3 --version` on macOS/Linux, `python --version` on Windows)
 - A **USB data cable** (charge-only cables will not enumerate a serial port)
 - An **ESP32-S3** board (e.g., N16R8, N8R8, DevKitC-1, SuperMini, or S3-Zero)
-- Firmware files from [GitHub Releases](https://github.com/gmg-design/ESP32-APC-UPS/releases):
+- Firmware files from [GitHub Releases](https://github.com/gabrielemur/ESP32-APC-UPS/releases):
   - `esp-apc-<version>-factory.bin`
   - `SHA256SUMS.txt` *(optional, recommended for verifying the download)*
 
